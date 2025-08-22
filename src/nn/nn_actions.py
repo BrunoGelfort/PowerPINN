@@ -683,6 +683,127 @@ class NeuralNetworkActions():
             return torch.mean(torch.stack(loss_list)), loss_list
 
     
+    def compute_currents_from_states(self, states):
+        """
+        compute the injection currents based on the PINN/ODE states at timestep.
+        Parameters
+        ----------
+        states : (B, 9) tensor of dynamic states at given times (already on correct device)
+            B is the batch size.
+
+        Returns
+        -------
+        (B, 2) tensor with [i_d, i_q]
+
+        """
+    def currents_from_states(self, states: torch.Tensor):
+        """
+        Solve for (vd, vq, id, iq, psid, psiq) from synchronous machine states,
+        and return (id, iq).
+    
+        states shape: (B, 9) or (9,)
+          Order: (delta, omega, e_q, e_d, psi__d, psi__q, vf, Vinfty, Xline)
+        Returns:
+          id, iq with shape (B,)
+        """
+        if not isinstance(states, torch.Tensor):
+            raise TypeError("Input must be torch.Tensor")
+    
+        # Ensure 2D (B, 9)
+        if states.ndim == 1:
+            states = states.unsqueeze(0)
+        B = states.size(0)
+        device, dtype = states.device, states.dtype
+    
+        # Extract variables
+        delta   = states[:, 0]
+        omega   = states[:, 1]    # kept for completeness (unused below)
+        e_q     = states[:, 2]
+        e_d     = states[:, 3]
+        psi_dd  = states[:, 4]    # psi__d
+        psi_qq  = states[:, 5]    # psi__q
+        vf      = states[:, 6]    # unused below but kept for completeness
+        Vinfty  = states[:, 7]
+        Xline   = states[:, 8]
+    
+        # Parameters as tensors on the right device/dtype
+        Xl   = torch.as_tensor(0.2,   device=device, dtype=dtype)
+        Xd   = torch.as_tensor(1.8,   device=device, dtype=dtype)
+        X_d  = torch.as_tensor(0.3,   device=device, dtype=dtype)
+        X__d = torch.as_tensor(0.25,  device=device, dtype=dtype)
+        Xq   = torch.as_tensor(1.7,   device=device, dtype=dtype)
+        X_q  = torch.as_tensor(0.55,  device=device, dtype=dtype)
+        X__q = torch.as_tensor(0.25,  device=device, dtype=dtype)
+        Ra   = torch.as_tensor(0.0025, device=device, dtype=dtype)
+        # T_do, T__do, T_qo, T__qo omitted since unused in this linear solve
+    
+        # Infinite bus angle assumed zero
+        # (vx_inf = Vinfty * cos(0) = Vinfty, vy_inf = 0)
+        vx_inf = Vinfty
+        vy_inf = torch.zeros_like(Vinfty)
+    
+        # Gammas
+        gamma_d1 = (X__d - Xl) / (X_d - Xl)
+        gamma_q1 = (X__q - Xl) / (X_q - Xl)
+    
+        # Trig
+        cos_d = torch.cos(delta)
+        sin_d = torch.sin(delta)
+    
+        # Build A: (B, 6, 6)
+        A = states.new_zeros((B, 6, 6))
+        A[:, 0, 0] = 1.0
+        A[:, 0, 2] = Ra
+        A[:, 0, 5] = 1.0
+    
+        A[:, 1, 1] = 1.0
+        A[:, 1, 3] = Ra
+        A[:, 1, 4] = -1.0
+    
+        A[:, 2, 2] = X__d
+        A[:, 2, 4] = 1.0
+    
+        A[:, 3, 3] = X__q
+        A[:, 3, 5] = 1.0
+    
+        A[:, 4, 0] = -sin_d
+        A[:, 4, 1] = -cos_d
+        A[:, 4, 2] =  Xline * cos_d
+        A[:, 4, 3] = -Xline * sin_d
+    
+        A[:, 5, 0] =  cos_d
+        A[:, 5, 1] = -sin_d
+        A[:, 5, 2] =  Xline * sin_d
+        A[:, 5, 3] =  Xline * cos_d
+    
+        # Build b: (B, 6)
+        b = states.new_zeros((B, 6))
+        b[:, 2] = gamma_d1 * e_q + (1.0 - gamma_d1) * psi_dd
+        b[:, 3] = -gamma_q1 * e_d + (1.0 - gamma_q1) * psi_qq
+        b[:, 4] = -vy_inf
+        b[:, 5] =  vx_inf
+    
+        # Optional: small Tikhonov for numerical stability
+        eps = getattr(self, "solve_regularization", 0.0)
+        if eps and eps > 0:
+            I = torch.eye(6, device=device, dtype=dtype).unsqueeze(0)  # (1,6,6)
+            A = A + eps * I
+    
+        # Solve (batched). torch.linalg.solve expects (B, n, n) and (B, n, k)
+        sol = torch.linalg.solve(A, b.unsqueeze(-1)).squeeze(-1)  # (B, 6)
+    
+        # Unpack
+        # vd = sol[:, 0]; vq = sol[:, 1]
+        id_ = sol[:, 2]
+        iq_ = sol[:, 3]
+        # psid = sol[:, 4]; psiq = sol[:, 5]
+    
+        currents = torch.stack((id_, iq_), dim=-1)  # (B, 2) = [id, iq]
+        
+        return currents
+
+        
+
     def pinn_train2(self, num_of_skip_data_points, num_of_skip_col_points, num_of_skip_val_points, wandb_run=None):
         """
         This function trains the neural network model
@@ -723,6 +844,9 @@ class NeuralNetworkActions():
         #last_update_iteration = 0
 
         print("getting in training")
+        self.weight_currents = getattr(self.cfg.nn.weighting, "weight_currents", 0.121)
+        print(f"current weights:{self.weight_currents}")
+        
         for epoch in range(self.cfg.nn.num_epochs):
     
             
@@ -744,19 +868,40 @@ class NeuralNetworkActions():
                         output_col0 = self.forward_pass(x_col_ic_batch) # calculate the nn output for the collocation points with time 0
                         loss_data = self.criterion(output, y_batch) # calculate the data loss
                         
+                        # NEW: current injection mismatch loss (id, iq)
+                        # Truth currents from y_batch: no gradient needed (saves memory); detach is fine too.
+                        with torch.no_grad():
+                            currents_truth = self.currents_from_states(y_batch) # size: (B,2)
+                        # Predicted currents from the NN output:
+                        currents_pred = self.currents_from_states(output)# size: (B,2)
+                        loss_currents = self.criterion(currents_pred, currents_truth)
+                            
                         loss_dt = [self.criterion(dydt0[:, i], ode0[:, i]) for i in range(dydt0.shape[1])]
                         mean_loss_dt = torch.mean(torch.stack(loss_dt))
                         mean_loss_pinn, loss_pinn = self.calc_adapt_criterion_loss(x_col_batch, dydt1, ode1)
                         loss_pinn = [self.criterion(dydt1[:, i], ode1[:, i]) for i in range(dydt1.shape[1])]
                         mean_loss_pinn = torch.mean(torch.stack(loss_pinn))
                         loss_pinn_ic = self.criterion(output_col0, y_col_ic_batch)
+                        
                         loss_total, self.losses = self.weighting_scheme.compute_weighted_loss(loss_data, loss_dt, loss_pinn, loss_pinn_ic, epoch) #total_iteration_count + iteration_count
+
+                        # add the cuurents-losses term with its own weight
+                        loss_total = loss_total + self.weight_currents * loss_currents
+                        
                         self.loss_total = loss_total
                         self.loss_data= loss_data
                         self.loss_dt = mean_loss_dt
                         self.loss_pinn = mean_loss_pinn
                         self.loss_pinn_ic = loss_pinn_ic
-                        self.weighting_scheme.log_losses([loss_total, loss_data, mean_loss_dt, mean_loss_pinn, loss_pinn_ic], epoch, ["total_loss","data", "dt", "pinn", "pinn_ic"])
+                        self.loss_currents = loss_currents
+                        
+                        #  Logging
+                        self.weighting_scheme.log_losses(
+                            [loss_total, loss_data, mean_loss_dt, mean_loss_pinn, loss_pinn_ic, loss_currents],
+                            epoch, ["total_loss","data","dt","pinn","pinn_ic","currents"]
+                        )
+                        
+                        #self.weighting_scheme.log_losses([loss_total, loss_data, mean_loss_dt, mean_loss_pinn, loss_pinn_ic], epoch, ["total_loss","data", "dt", "pinn", "pinn_ic"])
 
                         self.optimizer.zero_grad() # zero the gradients
                         loss_total.backward() # backpropagate the total weighted loss
@@ -770,6 +915,15 @@ class NeuralNetworkActions():
                     dydt1, ode1 = self.calculate_point_grad2(x_train_col, None)
                     output_col0 = self.forward_pass(x_train_col_ic)
                     loss_data = self.criterion(output, y_train)
+                    
+                    # >>> NEW: current-mismatch loss <<<
+                    with torch.no_grad():
+                        currents_truth = self.currents_from_states(y_train)   # shape (B, 2)
+                    
+                    currents_pred = self.currents_from_states(output)         # shape (B, 2)
+                    loss_currents = self.criterion(currents_pred, currents_truth)
+                    # >>> END NEW <<<
+
                     loss_dt = [self.criterion(dydt0[:, i], ode0[:, i]) for i in range(dydt0.shape[1])]
                     mean_loss_dt = torch.mean(torch.stack(loss_dt))
                     mean_loss_pinn, loss_pinn = self.calc_adapt_criterion_loss(x_train_col, dydt1, ode1)
@@ -777,12 +931,23 @@ class NeuralNetworkActions():
                     mean_loss_pinn = torch.mean(torch.stack(loss_pinn))
                     loss_pinn_ic = self.criterion(output_col0, y_train_col_ic)
                     loss_total, self.losses = self.weighting_scheme.compute_weighted_loss(loss_data, loss_dt, loss_pinn, loss_pinn_ic, epoch)
+                    
+                    # >>> NEW: add the extra term with its weight <<<
+                    loss_total = loss_total + self.weight_currents * loss_currents
+                    self.loss_currents = loss_currents
+                    # log it if you want it tracked
+                    self.weighting_scheme.log_losses(
+                        [loss_total, loss_data, mean_loss_dt, mean_loss_pinn, loss_pinn_ic, loss_currents],
+                        epoch, ["total_loss","data","dt","pinn","pinn_ic","currents"]
+                    )
+                    # >>> END NEW <<<
+
                     self.loss_total = loss_total
                     self.loss_data= loss_data
                     self.loss_dt = mean_loss_dt
                     self.loss_pinn = mean_loss_pinn
                     self.loss_pinn_ic = loss_pinn_ic
-                    self.weighting_scheme.log_losses([loss_total, loss_data, mean_loss_dt, mean_loss_pinn, loss_pinn_ic], epoch, ["total_loss","data", "dt", "pinn", "pinn_ic"])
+                    #self.weighting_scheme.log_losses([loss_total, loss_data, mean_loss_dt, mean_loss_pinn, loss_pinn_ic], epoch, ["total_loss","data", "dt", "pinn", "pinn_ic"])
                     self.optimizer.zero_grad()
                     loss_total.backward()
                     return loss_total
@@ -807,6 +972,12 @@ class NeuralNetworkActions():
             val_loss = loss_val_data.item() 
             val_dt_loss = mean_loss_val_physics.item() 
             
+            #NEW: currents losses
+            with torch.no_grad():
+                val_currents_truth = self.currents_from_states(y_val)
+                val_currents_pred  = self.currents_from_states(val_outputs)
+                val_loss_currents  = self.criterion(val_currents_pred, val_currents_truth).item()
+            
 
             #if total_iteration_count - last_update_iteration > self.cfg.nn.weighting.update_weights_freq:
                 # update the weights of the loss functions
@@ -820,7 +991,7 @@ class NeuralNetworkActions():
                     self.log_plot(val_outputs, y_val, epoch, wandb_run,x_val)
                 
             if (epoch + 1 ) % 50 == 0:
-                print(f'Epoch [{epoch+1}/{self.cfg.nn.num_epochs}], Loss: {self.loss_total.item():.4f}, Loss_data: {self.loss_data.item():.4f}, Loss_dt: {self.loss_dt.item():.4f}, Loss_pinn: {self.loss_pinn.item():.4f} , Loss_pinn_ic : {self.loss_pinn_ic.item():.4f}', val_loss, val_dt_loss)
+                print(f'Epoch [{epoch+1}/{self.cfg.nn.num_epochs}], Loss: {self.loss_total.item():.4f}, Loss_data: {self.loss_data.item():.4f}, Loss_dt: {self.loss_dt.item():.4f}, Loss_pinn: {self.loss_pinn.item():.4f}, loss_currents:{self.loss_currents.item():.4f} , Loss_pinn_ic : {self.loss_pinn_ic.item():.4f}', val_loss, val_dt_loss)
 
             # log all the losses for the epoch to wandb 
             save_iteration = 500 if self.cfg.nn.optimizer == "LBFGS" else 10000 # 20 iterations within the optimizer ->500*20 = 10000
@@ -834,6 +1005,7 @@ class NeuralNetworkActions():
                     log_data = {
                         "Val_loss": val_loss,
                         "Val_dt_loss": val_dt_loss,
+                        "Val_loss_currents": val_loss_currents,
                         "Loss": self.loss_total.item(),
                         "Loss_data": self.loss_data.item(),
                         "Loss_dt": self.loss_dt,
@@ -843,6 +1015,7 @@ class NeuralNetworkActions():
                         "Weight_dt": self.weight_dt,
                         "Weight_pinn": self.weight_pinn,
                         "Weight_pinn_ic": self.weight_pinn_ic,
+                        "Weight_currents": self.weight_currents,
                         "epoch": epoch
                     }
                     wandb_run.log(log_data)

@@ -52,7 +52,8 @@ if __name__ == "__main__":
             "weight_data": {"values": [1]},
             "weight_dt": {"values": [1e-3]},
             "weight_pinn": {"values": [1e-4]},
-            "weight_pinn_ic": {"values": [1e-3]}
+            "weight_pinn_ic": {"values": [1e-3]},
+            "weight_currents": {"values": [1e-2]}
         }
     }
 

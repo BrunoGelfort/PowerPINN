@@ -46,7 +46,8 @@ nn:
     flag_mean_weights : True # Create individual weights for each residual term of loss dt and loss pinn or not
     update_weight_method : "Static" # Choose between "Static", "ReLoBRaLo", "Dynamic", "Sam", "Gradient", "Ntk"
     update_weights_freq : 50 # if Dynamic or Sam, value must be >=1
-    weights: [1, 1e-3, 1e-4, 1e-3] # [1, 1e-3, 1e-4, 1e-3] [0, 0, 1e-4, 1e-3]
+    weights : [1, 1e-3, 1e-4, 1e-3] #
+    weight_currents : 0.1
 dirs:
   params_dir :  src/conf/params #${hydra:runtime.cwd}/src/conf/params
   init_conditions_dir : src/conf/initial_conditions #${hydra:runtime.cwd}/src/conf/initial_conditions
