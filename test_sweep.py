@@ -9,6 +9,7 @@ from src.functions import *
 from omegaconf import OmegaConf
 import wandb
 
+
 def train(config=None):
     run = wandb.init(config=config)
     config = run.config
@@ -31,9 +32,9 @@ def train(config=None):
     network2 = NeuralNetworkActions(cfg, modelling_full)
 
     # Set skip points and start training
-    num_of_skip_data_points = 23
-    num_of_skip_col_points = 19
-    num_of_skip_val_points = 4
+    num_of_skip_data_points = 1
+    num_of_skip_col_points = 1
+    num_of_skip_val_points = 1
 
     network2.pinn_train2(num_of_skip_data_points, num_of_skip_col_points, num_of_skip_val_points, run)
     run.finish()

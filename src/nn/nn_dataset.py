@@ -182,7 +182,7 @@ class DataSampler:
                 training_sample_l = training_sample_l[training_sample_l[:,0]<=time_limit].T # limit the time to time_limit
             y_train = training_sample_l[1:].T.clone().detach()
             x_train = training_sample_l.T
-            x_train[:,1:]=x_train[0][1:]
+            x_train[:, 1:] = x_train[0, 1:].clone()
             x_train = x_train.clone().detach().requires_grad_(True)
             x_train_list = torch.cat((x_train_list, x_train), 0)
             y_train_list = torch.cat((y_train_list, y_train), 0)

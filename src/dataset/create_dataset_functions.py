@@ -46,6 +46,8 @@ class ODE_modelling():
         self.num_of_points = config.num_of_points
         self.init_condition_bounds = config.model.init_condition_bounds
         self.sampling = config.model.sampling
+        self.focus_frac = config.model.focus_frac
+        self.focus_sigma_frac = config.model.focus_sigma_frac
         self.init_conditions_dir = config.dirs.init_conditions_dir
         self.dataset_dir = config.dirs.dataset_dir
         self.torch = config.model.torch
@@ -74,7 +76,7 @@ class ODE_modelling():
         return new_value_set
     
     
-    def append_element_set(self, value_set, Value_range, num_ranges):
+    def append_element_set_old(self, value_set, Value_range, num_ranges):
         """
         Appends an element to each state in the given value set by iterating over a range of values.
         
@@ -116,6 +118,108 @@ class ODE_modelling():
                     new_state.extend([value])
                     new_value_set.append(new_state)
         return new_value_set
+    
+        
+    def append_element_set(self, value_set, Value_range, num_ranges, steady_state_val):
+        """
+        (same docstring as before) 
+        """
+        rng = np.random.default_rng(self.seed if getattr(self, "seed", None) is not None else None)
+
+        # --- NEW: Normalize Value_range to (lo, hi), supporting scalar/1-elem/2-elem ---
+        try:
+            # Scalars (including numpy scalars) -> fixed value
+            if np.isscalar(Value_range):
+                lo = hi = float(Value_range)
+            else:
+                # Sequence-like (OmegaConf ListConfig acts like a sequence)
+                n = len(Value_range)
+                if n == 0:
+                    raise ValueError("Value_range is empty; need at least one number.")
+                elif n == 1:
+                    lo = hi = float(Value_range[0])  # fixed value
+                else:
+                    lo = float(Value_range[0])
+                    hi = float(Value_range[1])
+        except Exception as e:
+            raise TypeError(f"Value_range must be a scalar or a sequence with 1 or 2+ numbers; got {Value_range!r}") from e
+
+        width = hi - lo
+        # --- CHANGED: allow zero-width (fixed) ranges; only forbid inverted ranges ---
+        if width < 0:
+            raise ValueError(f"Invalid Value_range {Value_range}: upper bound must be >= lower bound.")
+
+        def to_abs(p01):
+            return lo + p01 * width
+
+        sampling = getattr(self, "sampling", "Random")
+
+        # --- Generate samples for the current variable ---
+        if sampling == "Random":
+            pts01 = rng.uniform(0.0, 1.0, num_ranges)
+            values = to_abs(pts01)
+
+        elif sampling == "Linear":
+            pts01 = np.linspace(0.0, 1.0, num_ranges)
+            values = to_abs(pts01)
+
+        elif sampling == "Lhs":
+            pts01 = lhs(n=1, samples=num_ranges).reshape(-1)
+            values = to_abs(pts01)
+
+        elif sampling == "Focused":
+            focus_frac = float(getattr(self, "focus_frac", 0.7))
+            sigma_frac = float(getattr(self, "focus_sigma_frac", 0.1))
+
+            # Target: provided steady_state_val or midpoint
+            if steady_state_val is None or not np.isfinite(steady_state_val):
+                target = (lo + hi) / 2.0
+            else:
+                target = float(steady_state_val)
+            target = float(np.clip(target, lo, hi))
+
+            if num_ranges <= 1:
+                values = np.array([target], dtype=float)
+            else:
+                n_focus = int(np.floor(focus_frac * num_ranges))
+                n_uniform = num_ranges - n_focus
+                sigma = max(1e-12, sigma_frac * max(width, 0.0))
+
+                focus_vals = rng.normal(loc=target, scale=sigma, size=max(0, n_focus))
+                focus_vals = np.clip(focus_vals, lo, hi)
+
+                uniform_vals = rng.uniform(lo, hi, size=max(0, n_uniform))
+                values = np.concatenate([focus_vals, uniform_vals]) if num_ranges > 0 else np.empty((0,), dtype=float)
+                rng.shuffle(values)
+        else:
+            raise Exception("Sampling method not implemented")
+
+        # NOTE: If width == 0, all strategies above naturally yield constant 'lo' (since to_abs collapses),
+        # and Focused yields the clipped target == lo == hi.
+
+        # --- Expand/append this column into the table ---
+        new_value_set = []
+        iterations = len(value_set) if len(value_set) > 1 else 1
+
+        if len(value_set) < 1:
+            # First column: seed the table
+            values = np.asarray(values, dtype=float)
+            if num_ranges > 1:
+                new_value_set = values.reshape(-1, 1).tolist()
+            else:
+                new_value_set = [[float(values.item())]]
+        else:
+            # Cartesian product: append each sampled value to each existing partial state
+            for j in range(iterations):
+                base = value_set[j]
+                if isinstance(base, np.ndarray):
+                    base = base.tolist()
+                for v in values:
+                    new_state = list(base) + [float(v)]
+                    new_value_set.append(new_state)
+
+        return new_value_set
+
 
     def check_ic_yaml(self,init_conditions):
         """
@@ -173,11 +277,13 @@ class ODE_modelling():
         set_of_values = []
         iterations = []
         variables = []
+        steady_states = []
         # Extract values, iterations and variables from init_conditions
         for condition in init_conditions:
             set_of_values.append(condition['range'])
             iterations.append(condition['iterations'])
             variables.append(condition['name'])
+            steady_states.append(condition['steady_state'])
 
         # Calculate the number of different initial conditions
         number_of_conditions = 1
@@ -194,11 +300,18 @@ class ODE_modelling():
         print(variables, "Variables")
         print(set_of_values,"Set of values for init conditions")
         print(iterations,"Iterations per value")
+        print(steady_states, "Steady-state values")
         #wandb.log({"Set of values for init conditions: ": set_of_values})
         #wandb.log({"Iterations per value: ": iterations})
         init_condition_table = []   
         for k in range(len(set_of_values)):
-            init_condition_table = self.append_element_set(init_condition_table, set_of_values[k], iterations[k])
+            init_condition_table = self.append_element_set(init_condition_table, set_of_values[k], iterations[k], steady_states[k])
+            
+        #                                 delta_0, wNpu,      e_q_0,       e_d_0,    psi__d_0,    psi__q_0,        vf_0, vinf, Xline
+        # Manually append the steady-state initial condition 100 times
+        for mn in range(100):
+            init_condition_table.append([ -0.95549845,  1. , 1.00781326,  0.18475942,  0.96652983, -0.40595431,  1.62706463, 1.03, 0.1])
+            
         return init_condition_table
 
     def solve(self, x0, method, modelling_full):

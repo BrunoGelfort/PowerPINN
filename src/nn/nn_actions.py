@@ -336,7 +336,16 @@ class NeuralNetworkActions():
 
         return y_processed
 
-
+    def calculate_ixiy_from_ode(self, output):
+        """
+        This function computes the cuurent injections ix and iy from the dynamic states of the ODE,
+        or the PINN output.
+        It only works if 'sauerpai' machine is used.
+        """
+        return
+        
+        
+        
 
     
     def calculate_point_grad2(self, x_train, y_train):
@@ -683,7 +692,15 @@ class NeuralNetworkActions():
             y_train (torch.Tensor): output data
             num_epochs (int): number of epochs
         """
-        x_train, y_train, x_train_col, x_train_col_ic, y_train_col_ic, x_val, y_val = self.data_loader.define_train_val_data2(self.cfg.dataset.perc_of_data_points, self.cfg.dataset.perc_of_col_points, num_of_skip_data_points, num_of_skip_col_points, num_of_skip_val_points) # define the training and validation data
+        (x_train, y_train, 
+         x_train_col, x_train_col_ic, y_train_col_ic, 
+         x_val, y_val) = self.data_loader.define_train_val_data2(
+             self.cfg.dataset.perc_of_data_points, 
+             self.cfg.dataset.perc_of_col_points, 
+             num_of_skip_data_points, 
+             num_of_skip_col_points, 
+             num_of_skip_val_points
+             ) # define the training and validation data
         # Create DataLoaders for batch processing
         batch_size = self.cfg.nn.batch_size if self.cfg.nn.batch_size != "None" else max(len(x_train), len(x_train_col), len(x_train_col_ic))
         train_loader = DataLoader(TensorDataset(x_train, y_train), batch_size=batch_size)

@@ -163,9 +163,10 @@ class SynchronousMachineModels():
         
         if self.model_flag == "sauerpai1":
             (delta, omega, e_q, e_d, psi__d, psi__q, vf, vinfty, Xline) = x
-    
+			
         if isinstance(delta, torch.Tensor):
             # --- TORCH version (NN learning, back/fwd prop.) ---
+            vreffff=1.03
             vf_min = -4.0
             vf_max = 4.0
             vf_limited = torch.clamp(vf, min=vf_min, max=vf_max)
@@ -223,12 +224,13 @@ class SynchronousMachineModels():
             de_ddt = (-e_d + (self.Xq - self.X_q) * (-gamma_q2 * psi__q + gamma_q1 * iq - gamma_d2 * e_d)) / self.T_q0
             dpsi__ddt = (-psi__d + e_q - (self.X_d - self.Xl) * id) / self.T__d0
             dpsi__qdt = (-psi__q - e_d - (self.X_q - self.Xl) * iq) / self.T__q0
-            dvfdt = self.KA * (vinfty - vt)
+            dvfdt = self.KA * (vreffff - vt)
             dvinftydt = 0
             dxlinedt = 0
     
         else:
             # --- NUMPY version (dataset creation) ---
+            vreffff=1.03
             vf_min = -4.0
             vf_max = 4.0
             vf_limited = np.clip(vf, vf_min, vf_max)
@@ -272,7 +274,7 @@ class SynchronousMachineModels():
             de_ddt = (-e_d + (self.Xq - self.X_q) * (-gamma_q2 * psi__q + gamma_q1 * iq - gamma_d2 * e_d)) / self.T_q0
             dpsi__ddt = (-psi__d + e_q - (self.X_d - self.Xl) * id) / self.T__d0
             dpsi__qdt = (-psi__q - e_d - (self.X_q - self.Xl) * iq) / self.T__q0
-            dvfdt = self.KA * (vinfty - vt)
+            dvfdt = self.KA * (vreffff - vt)
             dvinftydt = 0
             dxlinedt = 0
 
