@@ -176,16 +176,18 @@ class DataSampler:
         y_train_list = torch.tensor(())
         for training_sample in data:
             training_sample = torch.tensor(training_sample, dtype=torch.float32) # convert the trajectory to tensor
-            y_train = training_sample[1:].T.clone().detach().requires_grad_(True) # target data
-            if time_limit != 0:
-                training_sample_l = training_sample.T
-                training_sample_l = training_sample_l[training_sample_l[:,0]<=time_limit].T # limit the time to time_limit
-            y_train = training_sample_l[1:].T.clone().detach()
+            #arr = np.asarray(training_sample, dtype=np.float64)   
+            #training_sample = torch.from_numpy(arr)
+            # keep everything leaf, CPU, no grad; move/cast in the trainer
+            training_sample_l = training_sample.T
+            training_sample_l = training_sample_l[training_sample_l[:, 0] <= time_limit].T
+
+            y_train = training_sample_l[1:].T                    # no grad
             x_train = training_sample_l.T
-            x_train[:,1:]=x_train[0][1:]
-            x_train = x_train.clone().detach().requires_grad_(True)
+            x_train[:, 1:] = x_train[0, 1:].clone()
             x_train_list = torch.cat((x_train_list, x_train), 0)
             y_train_list = torch.cat((y_train_list, y_train), 0)
+
         self.time = min(time_limit, x_train_list[:,0].max().item())
         return x_train_list, y_train_list
 
@@ -389,7 +391,7 @@ class DataSampler:
         """
         self.ODE_modelling = ODE_modelling(self.cfg)
         col_points = self.ODE_modelling.create_init_conditions_set3() # create the initial conditions for the collocation points
-        col_points = torch.tensor(col_points).float()
+        col_points = torch.tensor(col_points, dtype=torch.float64)
         num_of_points = self.cfg.num_of_points # Define the number of points in the data for new collocation points
         time = torch.linspace(0, self.time, num_of_points).unsqueeze(1) # define time points 
         col_points_list = []
@@ -538,9 +540,11 @@ class TrajectorySampler:
         y_train_list = torch.tensor(())
         for training_sample in data:
             training_sample = torch.tensor(training_sample, dtype=torch.float32)
+            #arr = np.asarray(training_sample, dtype=np.float64)
+            #training_sample = torch.from_numpy(arr)
             y_train = training_sample[1:].T.clone().detach().requires_grad_(True)
             x_train = training_sample.T
-            x_train[:,1:]=x_train[0][1:]
+            x_train[:, 1:] = x_train[0, 1:].clone()
             #discrard the first row of x_train and y_train as they are the same
             #x_train = x_train[1:]
             #y_train = y_train[1:]
@@ -548,36 +552,6 @@ class TrajectorySampler:
             x_train_list = torch.cat((x_train_list, x_train), 0)
             y_train_list = torch.cat((y_train_list, y_train), 0)
         return x_train_list, y_train_list
-
-    def data_input_target_limited(self, data, time_limit):
-        """
-        Convert the loaded data into input and target data and limit the time to time_limit.
-
-        Args:
-            data (list): The loaded data.
-        
-        Returns:
-            x_train_list (torch.Tensor): The input data.
-            y_train_list (torch.Tensor): The target data.
-        """
-        x_train_list = torch.tensor(())
-        y_train_list = torch.tensor(())
-        for training_sample in data:
-            training_sample = torch.tensor(training_sample, dtype=torch.float32)
-            y_train = training_sample[1:].T.clone().detach().requires_grad_(True)
-            training_sample_l = training_sample.T
-            training_sample_l = training_sample_l[training_sample_l[:,0]<=time_limit].T # limit the time to time_limit
-            y_train = training_sample_l[1:].T.clone().detach()
-            x_train = training_sample_l.T
-            x_train[:,1:]=x_train[0][1:]
-            #discrard the first row of x_train and y_train as they are the same
-            #x_train = x_train[1:]
-            #y_train = y_train[1:]
-            x_train = x_train.clone().detach().requires_grad_(True)
-            x_train_list = torch.cat((x_train_list, x_train), 0)
-            y_train_list = torch.cat((y_train_list, y_train), 0)
-        return x_train_list, y_train_list
-
         
     
     def train_test_split(self, x_train, y_train, test_size, shuffle):

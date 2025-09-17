@@ -2,15 +2,17 @@ wandb:
   api_key: "Add your wandb key here"
   project: "Project_PINN_for_synchronous_machine"
 
-time : 1 # Total time
-num_of_points : 100 # Number of points - was 1000
+time : 0.01 # Total time
+num_of_points : 2 # Number of points - was 1000
 modelling_method : True # Modelling approach to be followed, ddelta = omega or ddelta = omega*Omega_B
 
 model:
   model_flag : "sauerpai1" #  Choose between "SM_IB" or "SM4" or "SM_AVR" or "SM_AVR_GOV" or "SM6"
   machine_num : 8
   init_condition_bounds : 1
-  sampling: "Lhs" # Choose between "Lhs" or "Linear" or "Random"
+  sampling: "Focused" # Choose between "Lhs" or "Linear" or "Random" OR "Focused"
+  focus_frac: 0.75   # (optional if sampling: "Focused") dial how concentrated it is around SS-IC
+  focus_sigma_frac: 0.08       # (optional) how tight the bump is
   torch : False
 
 dirs:

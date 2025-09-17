@@ -1,9 +1,11 @@
-- {name: delta, range: [-1.05, -0.9], iterations: 5} # was 10
-- {name: omega, range: [0.995, 1.005], iterations: 3} # was 5
-- {name: e_q, range: [1, 1.8], iterations: 2} # was 4
-- {name: e_d, range: [0.2, 1], iterations: 2}  # was 5
-- {name: psi__d, range: [0.5, 1.5], iterations: 3}
-- {name: psi__q, range: [-0.6, -0.2], iterations: 2} # was 3
-- {name: vf, range: [0.8, 2.4], iterations: 3} # was 4
-- {name: vinfty, range: [1.027, 1.033], iterations: 3} # was4
-- {name: Xline, range: [0.08, 0.2], iterations: 2} # was 4
+- {name: delta, range: [-0.3, 0.4], iterations: 5, steady_state:  -0.3412215716535727}
+- {name: omega, range: [0.995, 1.005], iterations: 3, steady_state: 1.0}
+- {name: e_q, range: [2, 3], iterations: 3, steady_state: 2.4477800618885985}
+- {name: e_d, range: [0.2, 1], iterations: 3, steady_state:  0.6684413730853114}
+- {name: psi__d, range: [1.5, 1.9], iterations: 3, steady_state:  1.7472302990561304}
+- {name: psi__q, range: [-1, -0.7], iterations: 3, steady_state: -0.8718800518504062}
+- {name: vf, range: [10,15], iterations: 4, steady_state: 12.956026504375625}
+- {name: vinfty, range: [0.7,0.8], iterations: 6, steady_state: 0.7681942270898043}
+- {name: vinftyang, range: [-0.93,-0.84], iterations: 6, steady_state: -0.8702610584883272}
+- {name: Xline, range: [0.10021371065042028], iterations: 1, steady_state: 0.10021371065042028}
+- {name: Rline, range: [0.05220049160809673], iterations: 1, steady_state: 0.05220049160809673}

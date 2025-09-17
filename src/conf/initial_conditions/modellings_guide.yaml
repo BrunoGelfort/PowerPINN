@@ -27,5 +27,5 @@
   full_name: "Synchronous Machine with 6 states, Automatic Voltage Regulator and Governor"
 
 - name: "sauerpai1"
-  keys: ["delta", "omega", "e_q", "e_d", "psi__d", "psi__q", "vf", "vinfty", "Xline"]
+  keys: ["delta", "omega", "e_q", "e_d", "psi__d", "psi__q", "vf", "vinfty", "vinftyang", "Xline", "Rline"]
   full_name: "Synchronous Machine (Sauer-Pai) with 6 states, simple Automatic Voltage Regulator"

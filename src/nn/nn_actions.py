@@ -14,6 +14,7 @@ from src.nn.gradient_based_weighting import PINNWeighting
 import numpy as np
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader, TensorDataset
+from pytorch_optimizer import SOAP
 
 
 class NeuralNetworkActions():
@@ -69,6 +70,13 @@ class NeuralNetworkActions():
      
     """
     def __init__(self, cfg, modelling_full): # The modelling equations are used, must be predefined, more choices to be added such as dynamic modelling
+        
+        # High precision: use 64 bit floats instead of 32
+        self.dtype = torch.float64
+        torch.set_default_dtype(self.dtype)
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        
         self.cfg = cfg
         set_random_seeds(cfg.seed) # set all seeds
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')  
@@ -88,7 +96,7 @@ class NeuralNetworkActions():
         
         self.SynchronousMachineModels = SynchronousMachineModels(self.cfg) # Create an instance of the class SM_modelling
         
-        self.model = self.model.to(self.device)
+        self.model = self.model.to(self.device, dtype=self.dtype)
         self.early_stopping = EarlyStopping(patience=cfg.nn.early_stopping_patience, verbose=True, delta=cfg.nn.early_stopping_min_delta)
         
 
@@ -103,7 +111,7 @@ class NeuralNetworkActions():
         else:
             self.optimizer = self.custom_optimizer(self.cfg.nn.optimizer, self.cfg.nn.lr)
         self.scheduler = self.custom_learning_rate(self.cfg.nn.lr_scheduler) # Define the learning rate scheduler
-        self.model = self.model.to(self.device)
+        self.model = self.model.to(self.device, dtype=self.dtype)
         self.early_stopping = EarlyStopping(patience=self.cfg.nn.early_stopping_patience, verbose=True, delta=self.cfg.nn.early_stopping_min_delta)
         if self.cfg.nn.update_weight_method=="ReLoBRaLo":
             self.relobralo_loss = ReLoBRaLoLoss()
@@ -174,6 +182,22 @@ class NeuralNetworkActions():
             optimizer = optim.RMSprop(self.model.parameters(), lr=learning_rate)
         elif optimizer_name == 'LBFGS':
             optimizer = optim.LBFGS(self.model.parameters(), lr=learning_rate, line_search_fn='strong_wolfe')
+        # >>> NEW <<<
+        elif optimizer_name == 'SOAP':
+            # optional per-optimizer settings under cfg.nn.soap (see section 4)
+            scfg = getattr(self.cfg.nn, 'soap', {})
+            return SOAP(
+                self.model.parameters(),
+                lr=learning_rate,
+                betas=tuple(scfg.get('betas', (0.95, 0.95))),
+                weight_decay=scfg.get('weight_decay', 0.01),
+                precondition_frequency=scfg.get('precondition_frequency', 10),
+                max_precond_dim=scfg.get('max_precond_dim', 10000),
+                merge_dims=scfg.get('merge_dims', False),
+                precondition_1d=scfg.get('precondition_1d', False),
+                normalize_grads=scfg.get('normalize_grads', False),
+                # data_format='channels_first' and correct_bias=True are SOAP defaults
+        )
         else:
             raise Exception("Optimizer not found")
         return optimizer
@@ -240,6 +264,7 @@ class NeuralNetworkActions():
             y_pred (torch.Tensor): predicted output data
         """
         self.model.eval()
+        x_test = x_test.to(self.device, dtype=self.dtype)  # <- guard
         with torch.no_grad():
             y_pred = self.forward_pass(x_test)
         return y_pred
@@ -283,60 +308,97 @@ class NeuralNetworkActions():
         else:
             raise Exception('Enter valid NN type! (zeroth_order or first_order')
         
-    def derivative(self, y, t):
+    def derivative(self, y, t, retain_graph: bool = True):
         """
         This function calculates the derivative of the model at d_y/d_t
         y1-y0 = dy_dt * (t1-t0), where t1-t0 = dt = 0.1001 for 1000 time intervals
         in order to crosscheck the results, I will calculate the derivative of the output of the model
         and compare it with the derivative of the output of the model
         """
-        dy = torch.autograd.grad(y, t, grad_outputs = torch.ones_like(y), create_graph=True, retain_graph=True)[0]
-        return dy
-
+        # NEW update:
+        """
+        d(y)/d(t) using a sum() to avoid allocating grad_outputs the size of y.
+        Set keep_for_more=True only if we call more autograd.grad() on the same graph.
+        """
+        return torch.autograd.grad(
+            y.sum(), t,
+            create_graph=True,
+            retain_graph=True,
+        )[0]
+        #dy = torch.autograd.grad(y, t, grad_outputs = torch.ones_like(y), create_graph=True, retain_graph=True)[0]
+        #return dy
 
     
     def calculate_autograd22(self, x_train):
         """
         This function calculates the output of the neural network model and the derivative of the output using the derivative function
         """
-        time = x_train[:,0].unsqueeze(1) # get the time column
+        #time = (x_train[:,0].unsqueeze(1)
+        #       .to(self.device, dtype=self.dtype)
+        #       .clone().detach().requires_grad_(True)) # get the time column
+        #no_time = x_train[:,1:].to(self.device, dtype=self.dtype) # get the input columns
+        #y = self.forward_nn(time=time, no_time = no_time)
+        #u = []
+        #for i in range(y.shape[1]):
+        #    u.append(self.derivative(y[:,i], time))
+        #u_all = torch.cat(u, 1)
+        #return y, u_all
+        # x_train must already have requires_grad_(True) set by the caller
+        time    = x_train[:, 0:1]                 # no clone/detach
+        no_time = x_train[:, 1:]
+        y = self.forward_nn(time=time, no_time=no_time)
 
-        no_time = x_train[:,1:] # get the input columns
-        y = self.forward_nn(time=time, no_time = no_time)
-        u = []
-        for i in range(y.shape[1]):
-            u.append(self.derivative(y[:,i], time))
-        u_all = torch.cat(u, 1)
+        grads = []
+        D = y.shape[1]
+        for i in range(D):
+            grads.append(self.derivative(y[:, i], time))
+        u_all = torch.cat(grads, dim=1)
         return y, u_all
+
+        
     
     def calculate_autograd(self, x_train):
         """
         This function calculates the output of the neural network model and the derivative of the output 
         """
-        time = x_train[:,0].unsqueeze(1) # get the time column SOSOSO check if x_train[1:,0] is required 
-        no_time = x_train[:,1:] # get the input columns
+        time = x_train[:,0].unsqueeze(1).to(self.device, dtype=self.dtype) # get the time column SOSOSO check if x_train[1:,0] is required 
+        no_time = x_train[:,1:].to(self.device, dtype=self.dtype) # get the input columns
         y, dy_dt = torch.autograd.functional.jvp( # calculate the jacobian vector product
-            func=lambda t: self.forward_nn(time=t, no_time = no_time), inputs=time ,v=torch.ones(time.shape).to(self.device), create_graph=True, retain_graph=True)
+            func=lambda t: self.forward_nn(time=t, no_time = no_time), inputs=time ,v=torch.ones_like(time), create_graph=True, retain_graph=True)
         return y, dy_dt
     
     def calculate_from_ode(self, output):
         """
         This function calculates the output(dy/dt) of the synchronous machine model for the given input y
+        (forced to double precision).
         """
+        # Ensure the input to the ODE is in float64 on the correct device
+        output = output.to(self.device, dtype=torch.float64)
+
+        # Call the selected ODE with float64 inputs
+        split_out = output.split(split_size=1, dim=1)
         if self.cfg.modelling_method:
-            y_processed = self.modelling_full.odequations(0, output.split(split_size=1, dim=1))
+            y_processed = self.modelling_full.odequations(0, split_out)
         else:
-            y_processed = self.modelling_full.odequations_v2(0, output.split(split_size=1, dim=1))
-        for i in range(len(y_processed)):
-            if type(y_processed[i]) == int:
-                value = y_processed[i]
-                y_processed[i] = torch.tensor(value).repeat(output.shape[0]).unsqueeze(1).to(self.device)
-        
-        y_processed = torch.cat(y_processed, 1)
+            y_processed = self.modelling_full.odequations_v2(0, split_out)
+
+        # Make every returned component float64 on the right device and correct shape
+        proc = []
+        for yi in y_processed:
+            if torch.is_tensor(yi):
+                t = yi.to(self.device, dtype=torch.float64)
+                if t.dim() == 0:         # scalar tensor -> expand to (N,1)
+                    t = t.expand(output.shape[0]).reshape(-1, 1)
+                elif t.dim() == 1:       # (N,) -> (N,1)
+                    t = t.unsqueeze(1)
+            else:
+                # numeric constant (e.g., int/float)
+                t = torch.tensor(yi, device=self.device, dtype=torch.float64).repeat(output.shape[0]).unsqueeze(1)
+            proc.append(t)
+
+        y_processed = torch.cat(proc, 1)
 
         return y_processed
-
-
 
     
     def calculate_point_grad2(self, x_train, y_train):
@@ -390,13 +452,6 @@ class NeuralNetworkActions():
     
     
 
-
-        
-
-
-    
-    
-
     def update_loss_weights(self, old_weight_data, old_weight_dt, old_weight_pinn, old_weight_pinn_ic, loss_data, loss_dt, loss_pinn, loss_pinn_ic, epoch):
         if self.cfg.nn.weighting.update_weight_method=="Static":
             return old_weight_data, old_weight_dt, old_weight_pinn, old_weight_pinn_ic
@@ -407,13 +462,15 @@ class NeuralNetworkActions():
             return new_weight_data, new_weight_dt, new_weight_pinn, new_weight_pinn_ic
         
         elif self.cfg.nn.weighting.update_weight_method=="Dynamic":
-            alpha_max = torch.tensor(0.2)
-            epochs_to_tenfold = self.update_weights_freq if self.cfg.nn.optimizer == "LBFGS" else self.update_weights_freq*20
-            epoch_factor = torch.tensor(10.0 ** (epoch / epochs_to_tenfold))
-            new_weight_data = torch.min(alpha_max, self.weight_data * epoch_factor)
-            new_weight_dt = torch.min(alpha_max, self.weight_dt * epoch_factor)
-            new_weight_pinn = torch.min(alpha_max, self.weight_pinn * epoch_factor)
-            new_weight_pinn_ic = torch.min(alpha_max, self.weight_pinn * epoch_factor)
+            alpha_max = torch.tensor(0.2, device=self.device, dtype=self.dtype)
+            epochs_to_tenfold = (self.update_weights_freq if self.cfg.nn.optimizer == "LBFGS"
+                                 else self.update_weights_freq*20)
+            epoch_factor = torch.tensor(10.0 ** (epoch / epochs_to_tenfold),
+                                        device=self.device, dtype=self.dtype)
+            new_weight_data = torch.min(alpha_max, torch.as_tensor(self.weight_data, device=self.device, dtype=self.dtype) * epoch_factor)
+            new_weight_dt   = torch.min(alpha_max, torch.as_tensor(self.weight_dt,   device=self.device, dtype=self.dtype) * epoch_factor)
+            new_weight_pinn = torch.min(alpha_max, torch.as_tensor(self.weight_pinn, device=self.device, dtype=self.dtype) * epoch_factor)
+            new_weight_pinn_ic = torch.min(alpha_max, torch.as_tensor(self.weight_pinn_ic, device=self.device, dtype=self.dtype) * epoch_factor)
             return new_weight_data, new_weight_dt, new_weight_pinn, new_weight_pinn_ic
         
         elif self.cfg.nn.weighting.update_weight_method=="Sam":
@@ -441,9 +498,12 @@ class NeuralNetworkActions():
 
     def initialize_loss_weights(self, weight_data, weight_dt, weight_pinn, weight_pinn_ic):
         if self.cfg.nn.weighting.update_weight_method=="Sam":
-            self.soft_attention_weights = torch.nn.Parameter(torch.tensor([weight_data,weight_dt,weight_pinn,weight_pinn_ic], dtype=torch.float32, requires_grad=True))
-            self.weight_mask = torch.tensor([weight_data, weight_dt, weight_pinn, weight_pinn_ic], dtype=torch.float32)
-            self.weight_mask = torch.where(self.weight_mask == 0, torch.tensor(0.0), torch.tensor(1.0))
+            self.soft_attention_weights = torch.nn.Parameter(torch.tensor([weight_data,weight_dt,weight_pinn,weight_pinn_ic], device=self.device, dtype=self.dtype, requires_grad=True))
+            self.weight_mask = torch.tensor([weight_data, weight_dt, weight_pinn, weight_pinn_ic],
+                                         device=self.device, dtype=self.dtype)
+            self.weight_mask = torch.where(self.weight_mask == 0,
+                                       torch.tensor(0.0, device=self.device, dtype=self.dtype),
+                                       torch.tensor(1.0, device=self.device, dtype=self.dtype))
             self.update_weights_freq = self.cfg.nn.weighting.update_weights_freq
 
         if self.cfg.nn.weighting.update_weight_method=="ReLoBRaLo":
@@ -520,7 +580,8 @@ class NeuralNetworkActions():
         ntk = jac_flattened @ jac_flattened.T
     
         return ntk
-    
+        
+    '''
     def pinn_train(self, weight_data, weight_dt, weight_pinn, weight_pinn_ic, perc_of_data, perc_of_col_data, num_of_skip_data_points, num_of_skip_col_points, num_of_skip_val_points, wandb_run=None):
         """
         This function trains the neural network model
@@ -577,14 +638,29 @@ class NeuralNetworkActions():
                     self.weight_data, self.weight_dt, self.weight_pinn, self.weight_pinn_ic = self.update_loss_weights(self.weight_data, self.weight_dt, self.weight_pinn, self.weight_pinn_ic, loss_data, loss_dt, loss_pinn, loss_pinn_ic, epoch)
 
                 
-                loss_total = loss_data * self.weight_data + loss_dt * self.weight_dt + loss_pinn * self.weight_pinn + loss_pinn_ic * self.weight_pinn_ic
-                self.loss_total = loss_total 
+                loss_total = (loss_data * self.weight_data
+                              + torch.mean(torch.stack(loss_dt))   * self.weight_dt
+                              + torch.mean(torch.stack(loss_pinn)) * self.weight_pinn
+                              + loss_pinn_ic * self.weight_pinn_ic)
+
+                self.loss_total_scalar    = float(loss_total.detach())
+                self.loss_data_scalar     = float(loss_data.detach())
+                self.loss_dt_scalar       = float(torch.mean(torch.stack(loss_dt)).detach())
+                self.loss_pinn_scalar     = float(torch.mean(torch.stack(loss_pinn)).detach())
+                self.loss_pinn_ic_scalar  = float(loss_pinn_ic.detach())
                 
                 loss_total.backward() # backpropagate the total weighted loss
                 
                 return loss_total
             
-            self.optimizer.step(closure) # update the weights of the model
+            #self.optimizer.step(closure) # update the weights of the model
+            try:
+                # LBFGS-style
+                self.optimizer.step(closure)
+            except TypeError:
+                # Adam/SOAP-style
+                _ = closure()          # does zero_grad(), backward()
+                self.optimizer.step()
             """
             if self.optimizer != "LBFGS":
                 self.scheduler.step()
@@ -611,7 +687,16 @@ class NeuralNetworkActions():
                 if wandb_run is not None:
                     self.log_plot(val_outputs, y_val, epoch, wandb_run,x_val)
                 
-                print(f'Epoch [{epoch+1}/{self.cfg.nn.num_epochs}], Loss: {self.loss_total.item():.4f}, Loss_data: {self.loss_data.item():.4f}, Loss_dt: {self.loss_dt.item():.4f}, Loss_pinn: {self.loss_pinn.item():.4f} , Loss_pinn_ic : {self.loss_pinn_ic.item():.4f}', val_loss)
+                #print(f'Epoch [{epoch+1}/{self.cfg.nn.num_epochs}], Loss: {self.loss_total.item():.4f}, Loss_data: {self.loss_data.item():.4f}, Loss_dt: {self.loss_dt.item():.4f}, Loss_pinn: {self.loss_pinn.item():.4f} , Loss_pinn_ic : {self.loss_pinn_ic.item():.4f}', val_loss)
+                print(f'Epoch [{epoch+1}/{self.cfg.nn.num_epochs}], '
+                      f'Loss: {self.loss_total_scalar:.4f}, '
+                      f'Loss_data: {self.loss_data_scalar:.4f}, '
+                      f'Loss_dt: {self.loss_dt_scalar:.4f}, '
+                      f'Loss_pinn: {self.loss_pinn_scalar:.4f}, '
+                      f'loss_currents: {self.loss_currents_scalar:.4f} , '
+                      f'Loss_pinn_ic: {self.loss_pinn_ic_scalar:.4f}',
+                      val_loss, val_dt_loss)
+
 
             # log all the losses for the epoch to wandb 
             save_iteration = 500 if self.cfg.nn.optimizer == "LBFGS" else 10000 # 20 iterations within the optimizer ->500*20 = 10000
@@ -635,11 +720,16 @@ class NeuralNetworkActions():
             if wandb_run is not None:
                     log_data = {
                         "Val_loss": val_loss,
-                        "Loss": self.loss_total.item(),
-                        "Loss_data": self.loss_data.item(),
-                        "Loss_dt": self.loss_dt,
-                        "Loss_pinn": self.loss_pinn,
-                        "Loss_pinn_ic": self.loss_pinn_ic,
+                        #"Loss": self.loss_total.item(),
+                        #"Loss_data": self.loss_data.item(),
+                        #"Loss_dt": self.loss_dt,
+                        #"Loss_pinn": self.loss_pinn,
+                        #"Loss_pinn_ic": self.loss_pinn_ic,
+                        "Loss": self.loss_total_scalar,
+                        "Loss_data": self.loss_data_scalar,
+                        "Loss_dt": self.loss_dt_scalar,
+                        "Loss_pinn": self.loss_pinn_scalar,
+                        "Loss_pinn_ic": self.loss_pinn_ic_scalar,
                         "Weight_data": self.weight_data,
                         "Weight_dt": self.weight_dt,
                         "Weight_pinn": self.weight_pinn,
@@ -652,6 +742,7 @@ class NeuralNetworkActions():
         self.final_name = os.path.join(folder_name, f"{self.cfg.model.model_flag}{self.cfg.nn.type}_{self.cfg.time}_{epoch+1}_{self.data_loader.training_shape}_{self.data_loader.training_col_shape}_{self.data_loader.validation_shape}_{self.cfg.dataset.transform_input}_{self.cfg.dataset.transform_output}_{weight_data}_{weight_dt}_{weight_pinn}_{weight_pinn_ic}_{self.cfg.nn.weighting.update_weight_method}")
         total_test_loss =  self.test_model(0,500,wandb_run)
         return 
+    '''
     
     def calc_adapt_criterion_loss(self, x_train, y_train, output):
         """
@@ -659,8 +750,7 @@ class NeuralNetworkActions():
         """
         if self.cfg.nn.time_factored_loss == True:
             time = x_train[:,0].unsqueeze(1) # get the time column
-            end_time = self.cfg.time 
-            end_time = torch.tensor([end_time]).to(self.device)
+            end_time = torch.as_tensor([self.cfg.time], device=self.device, dtype=self.dtype)
             time_factor = end_time - time
             self.criterion2 = self.criterion.__class__(reduction='none')
             # Calculate element-wise L1 loss and then scale by time factor
@@ -674,163 +764,421 @@ class NeuralNetworkActions():
             return torch.mean(torch.stack(loss_list)), loss_list
 
     
+
+    def currents_from_states(self, states: torch.Tensor):
+        """
+        Solve for (vd, vq, id, iq, psid, psiq) from synchronous machine states,
+        and return (id, iq).
+    
+        states shape: (B, 9) or (9,)
+          Order: (delta, omega, e_q, e_d, psi__d, psi__q, vf, Vinfty, Vinftyang, Xline)
+        Returns:
+          id, iq with shape (B,)
+        """
+        if not isinstance(states, torch.Tensor):
+            raise TypeError("Input must be torch.Tensor")
+    
+        # Ensure 2D (B, 9)
+        if states.ndim == 1:
+            states = states.unsqueeze(0)
+        B = states.size(0)
+        device, dtype = states.device, states.dtype
+    
+        # Extract variables
+        delta   = states[:, 0]
+        omega   = states[:, 1]    # kept for completeness (unused below)
+        e_q     = states[:, 2]
+        e_d     = states[:, 3]
+        psi_dd  = states[:, 4]    # psi__d
+        psi_qq  = states[:, 5]    # psi__q
+        vf      = states[:, 6]    # same, unused
+        Vinfty  = states[:, 7]
+        Vinftyang  = states[:, 8]
+        Xline   = states[:, 9]
+        Rline   = states[:, 10]
+    
+        # Parameters as tensors on the right device/dtype
+        Xl   = torch.as_tensor(0.2,   device=device, dtype=dtype)
+        Xd   = torch.as_tensor(1.8,   device=device, dtype=dtype)
+        X_d  = torch.as_tensor(0.3,   device=device, dtype=dtype)
+        X__d = torch.as_tensor(0.25,  device=device, dtype=dtype)
+        Xq   = torch.as_tensor(1.7,   device=device, dtype=dtype)
+        X_q  = torch.as_tensor(0.55,  device=device, dtype=dtype)
+        X__q = torch.as_tensor(0.25,  device=device, dtype=dtype)
+        Ra   = torch.as_tensor(0.0025, device=device, dtype=dtype)
+        # T_do, T__do, T_qo, T__qo omitted since unused in this linear solve
+    
+        # Infinite bus angle assumed zero
+        # (vx_inf = Vinfty * cos(0) = Vinfty, vy_inf = 0)
+        vx_inf = Vinfty * torch.cos(Vinftyang)
+        vy_inf = Vinfty * torch.sin(Vinftyang)
+    
+        # Gammas
+        gamma_d1 = (X__d - Xl) / (X_d - Xl)
+        gamma_q1 = (X__q - Xl) / (X_q - Xl)
+    
+        # Trig
+        cos_d = torch.cos(delta)
+        sin_d = torch.sin(delta)
+    
+        # Build A: (B, 6, 6)
+        A = states.new_zeros((B, 6, 6))
+        A[:, 0, 0] = 1.0
+        A[:, 0, 2] = Ra
+        A[:, 0, 5] = 1.0
+    
+        A[:, 1, 1] = 1.0
+        A[:, 1, 3] = Ra
+        A[:, 1, 4] = -1.0
+    
+        A[:, 2, 2] = X__d
+        A[:, 2, 4] = 1.0
+    
+        A[:, 3, 3] = X__q
+        A[:, 3, 5] = 1.0
+    
+        A[:, 4, 0] = cos_d
+        A[:, 4, 1] = -sin_d
+        A[:, 4, 2] =  -Rline*cos_d + Xline*sin_d
+        A[:, 4, 3] =  Rline*sin_d + Xline*cos_d
+    
+        A[:, 5, 0] =  sin_d
+        A[:, 5, 1] =  cos_d
+        A[:, 5, 2] = -Rline*sin_d - Xline*cos_d
+        A[:, 5, 3] =  Rline*cos_d + Xline*sin_d
+    
+        # Build b: (B, 6)
+        b = states.new_zeros((B, 6))
+        b[:, 2] = gamma_d1 * e_q + (1.0 - gamma_d1) * psi_dd
+        b[:, 3] = -gamma_q1 * e_d + (1.0 - gamma_q1) * psi_qq
+        b[:, 4] = vx_inf
+        b[:, 5] = vy_inf
+    
+        # Optional: small Tikhonov for numerical stability
+        eps = getattr(self, "solve_regularization", 0.0)
+        if eps and eps > 0:
+            I = torch.eye(6, device=device, dtype=dtype).unsqueeze(0)  # (1,6,6)
+            A = A + eps * I
+    
+        # Solve (batched). torch.linalg.solve expects (B, n, n) and (B, n, k)
+        sol = torch.linalg.solve(A, b.unsqueeze(-1)).squeeze(-1)  # (B, 6)
+    
+        # Unpack
+        # vd = sol[:, 0]; vq = sol[:, 1]
+        id_ = sol[:, 2]
+        iq_ = sol[:, 3]
+        # psid = sol[:, 4]; psiq = sol[:, 5]
+    
+        currents = torch.stack((id_, iq_), dim=-1)  # (B, 2) = [id, iq]
+        
+        return currents
+
+        
     def pinn_train2(self, num_of_skip_data_points, num_of_skip_col_points, num_of_skip_val_points, wandb_run=None):
         """
-        This function trains the neural network model
-
-        Args:
-            x_train (torch.Tensor): input data
-            y_train (torch.Tensor): output data
-            num_epochs (int): number of epochs
+        Train the model with all tensors on a consistent device/dtype, and ensure
+        inputs used for time derivatives require gradients.
         """
-        x_train, y_train, x_train_col, x_train_col_ic, y_train_col_ic, x_val, y_val = self.data_loader.define_train_val_data2(self.cfg.dataset.perc_of_data_points, self.cfg.dataset.perc_of_col_points, num_of_skip_data_points, num_of_skip_col_points, num_of_skip_val_points) # define the training and validation data
-        # Create DataLoaders for batch processing
-        batch_size = self.cfg.nn.batch_size if self.cfg.nn.batch_size != "None" else max(len(x_train), len(x_train_col), len(x_train_col_ic))
-        train_loader = DataLoader(TensorDataset(x_train, y_train), batch_size=batch_size)
-        collocation_loader = DataLoader(x_train_col, batch_size=batch_size)
-        col_ic_loader = DataLoader(TensorDataset(x_train_col_ic, y_train_col_ic), batch_size=batch_size)
+        # ---------------------------------------------------------------------
+        # 0) Single source of truth for device & dtype
+        # ---------------------------------------------------------------------
+        device = self.device
+        dtype = getattr(self, "dtype", next(self.model.parameters()).dtype)
 
-        print("Number of labeled training data:", x_train.shape[0], 
-            "Number of collocation points:", x_train_col.shape[0], 
-            "Number of collocation points (IC):", x_train_col_ic.shape[0], 
-            "Number of validation data:", x_val.shape[0])
-        
-        folder_name=self.folder_name_f2(self.cfg)
-        os.makedirs(os.path.join(self.cfg.dirs.model_dir, folder_name),exist_ok=True)
+        def _to(x):  # convenience: move to device + cast dtype
+            return x.to(device=device, dtype=dtype)
+
+        # ---------------------------------------------------------------------
+        # 1) Load and cast all data to the same dtype BEFORE creating DataLoaders
+        # ---------------------------------------------------------------------
+        (x_train, y_train,
+         x_train_col, x_train_col_ic, y_train_col_ic,
+         x_val, y_val) = self.data_loader.define_train_val_data2(
+            self.cfg.dataset.perc_of_data_points,
+            self.cfg.dataset.perc_of_col_points,
+            num_of_skip_data_points,
+            num_of_skip_col_points,
+            num_of_skip_val_points
+        )
+
+        x_train, y_train             = _to(x_train), _to(y_train)
+        x_train_col                  = _to(x_train_col)
+        x_train_col_ic, y_train_col_ic = _to(x_train_col_ic), _to(y_train_col_ic)
+        x_val, y_val                 = _to(x_val), _to(y_val)
+
+        # DataLoaders now yield batches already in the correct dtype/device
+        batch_size = (self.cfg.nn.batch_size if self.cfg.nn.batch_size != "None"
+                      else max(len(x_train), len(x_train_col), len(x_train_col_ic)))
+
+        train_loader        = DataLoader(TensorDataset(x_train, y_train), batch_size=batch_size)
+        collocation_loader  = DataLoader(x_train_col, batch_size=batch_size)
+        col_ic_loader       = DataLoader(TensorDataset(x_train_col_ic, y_train_col_ic), batch_size=batch_size)
+
+        print("Number of labeled training data:", x_train.shape[0],
+              "Number of collocation points:", x_train_col.shape[0],
+              "Number of collocation points (IC):", x_train_col_ic.shape[0],
+              "Number of validation data:", x_val.shape[0])
+
+        folder_name = self.folder_name_f2(self.cfg)
+        os.makedirs(os.path.join(self.cfg.dirs.model_dir, folder_name), exist_ok=True)
         self.wandb_run = wandb_run
-        
-        self.weighting_scheme = PINNWeighting(self.model, self.cfg, self.device, self.output_dim, self.wandb_run)
-        # Variable to accumulate the total iteration count
-        #total_iteration_count = 0
-        # Variable to store the last update iteration
-        #last_update_iteration = 0
+
+        self.weighting_scheme = PINNWeighting(self.model, self.cfg, device, self.output_dim, self.wandb_run)
 
         print("getting in training")
+        self.weight_currents = getattr(self.cfg.nn.weighting, "weight_currents", 0.121)
+        print(f"current weights:{self.weight_currents}")
+        weight_currents_t = torch.as_tensor(self.weight_currents, device=device, dtype=dtype)
+
         for epoch in range(self.cfg.nn.num_epochs):
-    
-            
-            self.model.train() # set the model to training mode
+            self.model.train()
+
+            # optional loss schedule switch
+            if epoch == 300 and not isinstance(self.criterion, nn.L1Loss):
+                print(f">>> Switching loss from {type(self.criterion).__name__} to L1Loss at epoch {epoch+1}")
+                self.criterion = nn.L1Loss()
+
             if self.cfg.nn.batch_size != "None":
-            # Training loop with batches
-                for (x_batch, y_batch), x_col_batch, (x_ic_batch, y_ic_batch) in zip(train_loader, collocation_loader, col_ic_loader):
-                    
-                    # Move data to the correct device
-                    x_batch, y_batch = x_batch.to(self.device), y_batch.to(self.device)
-                    x_col_batch = x_col_batch.to(self.device)
-                    x_col_ic_batch, y_col_ic_batch = x_ic_batch.to(self.device), y_ic_batch.to(self.device)
+                # ----------------------
+                # Batched training path
+                # ----------------------
+                for (x_batch, y_batch), x_col_batch, (x_ic_batch, y_ic_batch) in zip(
+                    train_loader, collocation_loader, col_ic_loader
+                ):
+                    # Tensors already correct dtype/device from DataLoader + prep above.
+                    # Enable grads on the inputs where we'll need time derivatives.
+                    x_batch.requires_grad_(True)
+                    x_col_batch.requires_grad_(True)
+
+                    # For IC batch we do not need input grads (no derivatives used).
+                    x_ic_batch.requires_grad_(False)
 
                     def closure():
-                        #nonlocal iteration_count
-                        #iteration_count += 1
-                        output, dydt0, ode0 = self.calculate_point_grad2(x_batch, y_batch) # calculate nn output and its gradient for the data points, and the ode solution for the target y_train
-                        dydt1, ode1 = self.calculate_point_grad2(x_col_batch, None) # calculate nn output gradient for the collocation points, and the ode solution for the nn output
-                        output_col0 = self.forward_pass(x_col_ic_batch) # calculate the nn output for the collocation points with time 0
-                        loss_data = self.criterion(output, y_batch) # calculate the data loss
-                        
+                        # ----- data point physics -----
+                        output, dydt0, ode0 = self.calculate_point_grad2(x_batch, y_batch)
+                        # ----- collocation physics -----
+                        dydt1, ode1 = self.calculate_point_grad2(x_col_batch, None)
+                        # ----- initial condition (t=0) -----
+                        output_col0 = self.forward_pass(x_ic_batch)
+
+                        # Data loss
+                        loss_data = self.criterion(output, y_batch)
+
+                        # Currents mismatch (typed to the same dtype)
+                        with torch.no_grad():
+                            currents_truth = self.currents_from_states(y_batch)   # (B,2) same dtype/device as y_batch
+                        currents_pred   = self.currents_from_states(output)      # (B,2)
+                        loss_currents   = self.criterion(currents_pred, currents_truth)
+
+                        # Physics losses
                         loss_dt = [self.criterion(dydt0[:, i], ode0[:, i]) for i in range(dydt0.shape[1])]
                         mean_loss_dt = torch.mean(torch.stack(loss_dt))
-                        mean_loss_pinn, loss_pinn = self.calc_adapt_criterion_loss(x_col_batch, dydt1, ode1)
+
+                        # (If you want the time-factored variant, keep your helper call; here we keep your original per-dim logic.)
                         loss_pinn = [self.criterion(dydt1[:, i], ode1[:, i]) for i in range(dydt1.shape[1])]
                         mean_loss_pinn = torch.mean(torch.stack(loss_pinn))
-                        loss_pinn_ic = self.criterion(output_col0, y_col_ic_batch)
-                        loss_total, self.losses = self.weighting_scheme.compute_weighted_loss(loss_data, loss_dt, loss_pinn, loss_pinn_ic, epoch) #total_iteration_count + iteration_count
-                        self.loss_total = loss_total
-                        self.loss_data= loss_data
-                        self.loss_dt = mean_loss_dt
-                        self.loss_pinn = mean_loss_pinn
-                        self.loss_pinn_ic = loss_pinn_ic
-                        self.weighting_scheme.log_losses([loss_total, loss_data, mean_loss_dt, mean_loss_pinn, loss_pinn_ic], epoch, ["total_loss","data", "dt", "pinn", "pinn_ic"])
 
-                        self.optimizer.zero_grad() # zero the gradients
-                        loss_total.backward() # backpropagate the total weighted loss
+                        loss_pinn_ic = self.criterion(output_col0, y_ic_batch)
+
+                        # Combine with your weighting scheme (dtype-consistent)
+                        loss_total, self.losses = self.weighting_scheme.compute_weighted_loss(
+                            loss_data, loss_dt, loss_pinn, loss_pinn_ic, epoch
+                        )
+                        # Add currents term with its (typed) weight
+                        loss_total = loss_total + weight_currents_t * loss_currents
+
+                        # Stash for logging/printing
+                        #self.loss_total  = loss_total
+                        #self.loss_data   = loss_data
+                        #self.loss_dt     = mean_loss_dt
+                        #self.loss_pinn   = mean_loss_pinn
+                        #self.loss_pinn_ic= loss_pinn_ic
+                        #self.loss_currents = loss_currents
                         
+                        self.loss_total_scalar    = float(loss_total.detach())
+                        self.loss_data_scalar     = float(loss_data.detach())
+                        self.loss_dt_scalar       = float(mean_loss_dt.detach())
+                        self.loss_pinn_scalar     = float(mean_loss_pinn.detach())
+                        self.loss_pinn_ic_scalar  = float(loss_pinn_ic.detach())
+                        self.loss_currents_scalar = float(loss_currents.detach())
+
+                        self.weighting_scheme.log_losses(
+                            [loss_total, loss_data, mean_loss_dt, mean_loss_pinn, loss_pinn_ic, loss_currents],
+                            epoch, ["total_loss","data","dt","pinn","pinn_ic","currents"]
+                        )
+
+                        self.optimizer.zero_grad(set_to_none=True)
+                        loss_total.backward()
                         return loss_total
-                
-                    self.optimizer.step(closure) # update the weights of the model
+
+                    try:
+                        # LBFGS-style
+                        self.optimizer.step(closure)
+                    except TypeError:
+                        # Adam/SOAP-style
+                        _ = closure()          # does zero_grad(), backward()
+                        self.optimizer.step()
+
+                    # After the LBFGS step, it's fine to clear the grad flags (new batches will set them again).
+                    x_batch.requires_grad_(False)
+                    x_col_batch.requires_grad_(False)
+                    
+
             else:
+                # ----------------------
+                # Full-batch training path
+                # ----------------------
+                # Enable grads on inputs used for time derivatives
+                x_train.requires_grad_(True)
+                x_train_col.requires_grad_(True)
+                x_train_col_ic.requires_grad_(False)
+
                 def closure():
-                    output, dydt0, ode0 = self.calculate_point_grad2(x_train, y_train) # calculate nn output and its gradient for the data points, and the ode solution for the target y_train
-                    dydt1, ode1 = self.calculate_point_grad2(x_train_col, None)
-                    output_col0 = self.forward_pass(x_train_col_ic)
+                    output, dydt0, ode0 = self.calculate_point_grad2(x_train, y_train)
+                    dydt1, ode1         = self.calculate_point_grad2(x_train_col, None)
+                    output_col0         = self.forward_pass(x_train_col_ic)
+
                     loss_data = self.criterion(output, y_train)
+
+                    with torch.no_grad():
+                        currents_truth = self.currents_from_states(y_train)
+                    currents_pred   = self.currents_from_states(output)
+                    loss_currents   = self.criterion(currents_pred, currents_truth)
+
                     loss_dt = [self.criterion(dydt0[:, i], ode0[:, i]) for i in range(dydt0.shape[1])]
                     mean_loss_dt = torch.mean(torch.stack(loss_dt))
-                    mean_loss_pinn, loss_pinn = self.calc_adapt_criterion_loss(x_train_col, dydt1, ode1)
+
                     loss_pinn = [self.criterion(dydt1[:, i], ode1[:, i]) for i in range(dydt1.shape[1])]
                     mean_loss_pinn = torch.mean(torch.stack(loss_pinn))
+
                     loss_pinn_ic = self.criterion(output_col0, y_train_col_ic)
-                    loss_total, self.losses = self.weighting_scheme.compute_weighted_loss(loss_data, loss_dt, loss_pinn, loss_pinn_ic, epoch)
-                    self.loss_total = loss_total
-                    self.loss_data= loss_data
-                    self.loss_dt = mean_loss_dt
-                    self.loss_pinn = mean_loss_pinn
-                    self.loss_pinn_ic = loss_pinn_ic
-                    self.weighting_scheme.log_losses([loss_total, loss_data, mean_loss_dt, mean_loss_pinn, loss_pinn_ic], epoch, ["total_loss","data", "dt", "pinn", "pinn_ic"])
-                    self.optimizer.zero_grad()
+
+                    loss_total, self.losses = self.weighting_scheme.compute_weighted_loss(
+                        loss_data, loss_dt, loss_pinn, loss_pinn_ic, epoch
+                    )
+                    loss_total = loss_total + weight_currents_t * loss_currents
+
+                    #self.loss_total   = loss_total
+                    #self.loss_data    = loss_data
+                    #self.loss_dt      = mean_loss_dt
+                    #self.loss_pinn    = mean_loss_pinn
+                    #self.loss_pinn_ic = loss_pinn_ic
+                    #self.loss_currents= loss_currents
+                    
+                    self.loss_total_scalar    = float(loss_total.detach())
+                    self.loss_data_scalar     = float(loss_data.detach())
+                    self.loss_dt_scalar       = float(mean_loss_dt.detach())
+                    self.loss_pinn_scalar     = float(mean_loss_pinn.detach())
+                    self.loss_pinn_ic_scalar  = float(loss_pinn_ic.detach())
+                    self.loss_currents_scalar = float(loss_currents.detach())
+
+                    self.weighting_scheme.log_losses(
+                        [loss_total, loss_data, mean_loss_dt, mean_loss_pinn, loss_pinn_ic, loss_currents],
+                        epoch, ["total_loss","data","dt","pinn","pinn_ic","currents"]
+                    )
+
+                    self.optimizer.zero_grad(set_to_none=True)
                     loss_total.backward()
                     return loss_total
-                
-                self.optimizer.step(closure)
 
-            """
-            if self.optimizer != "LBFGS":
-                self.scheduler.step()
-            """
-            #total_iteration_count += iteration_count
+                try:
+                    # LBFGS-style
+                    self.optimizer.step(closure)
+                except TypeError:
+                    # Adam/SOAP-style
+                    _ = closure()          # does zero_grad(), backward()
+                    self.optimizer.step()
 
-            # Validation
+                # Optional: turn off requires_grad on the big holders after the step
+                x_train.requires_grad_(False)
+                x_train_col.requires_grad_(False)
+
+            # -----------------------------------------------------------------
+            # Validation (consistent dtype + enable grads only for validation d/dt)
+            # -----------------------------------------------------------------
             self.model.eval()
-            
-            val_outputs, val_dydt0, val_ode0 = self.calculate_point_grad2(x_val, y_val)
-            # add the losses
+
+            x_val_req = x_val.detach().clone().requires_grad_(True)
+            with torch.no_grad():
+                # We need gradients of outputs w.r.t. time; calculate_point_grad2 will
+                # create the necessary graph from x_val_req (requires_grad=True).
+                pass
+
+            val_outputs, val_dydt0, val_ode0 = self.calculate_point_grad2(x_val_req, y_val)
+
             loss_val_data = self.criterion(val_outputs, y_val)
             loss_val_physics = [self.criterion(val_dydt0[:, i], val_ode0[:, i]) for i in range(val_dydt0.shape[1])]
             mean_loss_val_physics = torch.mean(torch.stack(loss_val_physics))
-                
-            val_loss = loss_val_data.item() 
-            val_dt_loss = mean_loss_val_physics.item() 
-            
 
-            #if total_iteration_count - last_update_iteration > self.cfg.nn.weighting.update_weights_freq:
-                # update the weights of the loss functions
-            #    last_update_iteration = total_iteration_count
+            val_loss     = loss_val_data.item()
+            val_dt_loss  = mean_loss_val_physics.item()
+
+            with torch.no_grad():
+                val_currents_truth = self.currents_from_states(y_val)
+                val_currents_pred  = self.currents_from_states(val_outputs)
+                val_loss_currents  = self.criterion(val_currents_pred, val_currents_truth).item()
+
+            # Periodic weight update/logging
             if (epoch + 1) % self.cfg.nn.weighting.update_weights_freq == 0:
-                if self.cfg.nn.weighting.update_weight_method=="Sam":
+                if self.cfg.nn.weighting.update_weight_method == "Sam":
                     self.weighting_scheme.update_weights(self.losses, epoch)
-            
-                # log some plots to wandb
                 if wandb_run is not None:
-                    self.log_plot(val_outputs, y_val, epoch, wandb_run,x_val)
-                
-            if (epoch + 1 ) % 50 == 0:
-                print(f'Epoch [{epoch+1}/{self.cfg.nn.num_epochs}], Loss: {self.loss_total.item():.4f}, Loss_data: {self.loss_data.item():.4f}, Loss_dt: {self.loss_dt.item():.4f}, Loss_pinn: {self.loss_pinn.item():.4f} , Loss_pinn_ic : {self.loss_pinn_ic.item():.4f}', val_loss, val_dt_loss)
+                    self.log_plot(val_outputs, y_val, epoch, wandb_run, x_val)
 
-            # log all the losses for the epoch to wandb 
-            save_iteration = 500 if self.cfg.nn.optimizer == "LBFGS" else 10000 # 20 iterations within the optimizer ->500*20 = 10000
+            if (epoch + 1) % 50 == 0:
+                #print(f'Epoch [{epoch+1}/{self.cfg.nn.num_epochs}], '
+                #      f'Loss: {self.loss_total.item():.4f}, '
+                #      f'Loss_data: {self.loss_data.item():.4f}, '
+                #      f'Loss_dt: {self.loss_dt.item():.4f}, '
+                #      f'Loss_pinn: {self.loss_pinn.item():.4f}, '
+                #      f'loss_currents:{self.loss_currents.item():.4f} , '
+                #      f'Loss_pinn_ic : {self.loss_pinn_ic.item():.4f}',
+                #      val_loss, val_dt_loss)
+                      
+                print(f'Epoch [{epoch+1}/{self.cfg.nn.num_epochs}], '
+                      f'Loss: {self.loss_total_scalar:.4f}, '
+                      f'Loss_data: {self.loss_data_scalar:.4f}, '
+                      f'Loss_dt: {self.loss_dt_scalar:.4f}, '
+                      f'Loss_pinn: {self.loss_pinn_scalar:.4f}, '
+                      f'loss_currents: {self.loss_currents_scalar:.4f} , '
+                      f'Loss_pinn_ic: {self.loss_pinn_ic_scalar:.4f}',
+                      val_loss, val_dt_loss)
+
+            # Save & log periodically
+            save_iteration = 500 if self.cfg.nn.optimizer == "LBFGS" else 10000
             if (epoch + 1) % save_iteration == 0:
-                
-                name = f"{self.cfg.model.model_flag}{self.cfg.nn.type}_{self.cfg.time}_{epoch+1}_{self.data_loader.training_shape}_{self.data_loader.training_col_shape}_{self.data_loader.validation_shape}_{self.cfg.dataset.transform_input}_{self.cfg.dataset.transform_output}_{self.weight_data}_{self.weight_dt}_{self.weight_pinn}_{self.weight_pinn_ic}_{self.cfg.nn.weighting.update_weight_method}.pth"
-
+                name = (f"{self.cfg.model.model_flag}{self.cfg.nn.type}_{self.cfg.time}_{epoch+1}_"
+                        f"{self.data_loader.training_shape}_{self.data_loader.training_col_shape}_"
+                        f"{self.data_loader.validation_shape}_{self.cfg.dataset.transform_input}_"
+                        f"{self.cfg.dataset.transform_output}_{self.weight_data}_{self.weight_dt}_"
+                        f"{self.weight_pinn}_{self.weight_pinn_ic}_{self.cfg.nn.weighting.update_weight_method}.pth")
                 self.save_model(os.path.join(folder_name, name))
-            
+
                 if wandb_run is not None:
                     log_data = {
                         "Val_loss": val_loss,
                         "Val_dt_loss": val_dt_loss,
-                        "Loss": self.loss_total.item(),
-                        "Loss_data": self.loss_data.item(),
-                        "Loss_dt": self.loss_dt,
-                        "Loss_pinn": self.loss_pinn,
-                        "Loss_pinn_ic": self.loss_pinn_ic,
+                        "Val_loss_currents": val_loss_currents,
+                        #"Loss": self.loss_total.item(),
+                        #"Loss_data": self.loss_data.item(),
+                        #"Loss_dt": self.loss_dt,
+                        #"Loss_pinn": self.loss_pinn,
+                        #"Loss_pinn_ic": self.loss_pinn_ic,
+                        "Loss": self.loss_total_scalar,
+                        "Loss_data": self.loss_data_scalar,
+                        "Loss_dt": self.loss_dt_scalar,
+                        "Loss_pinn": self.loss_pinn_scalar,
+                        "Loss_pinn_ic": self.loss_pinn_ic_scalar,
                         "Weight_data": self.weight_data,
                         "Weight_dt": self.weight_dt,
                         "Weight_pinn": self.weight_pinn,
                         "Weight_pinn_ic": self.weight_pinn_ic,
+                        "Weight_currents": float(self.weight_currents),
                         "epoch": epoch
                     }
                     wandb_run.log(log_data)
 
-
+            # Early stopping
             if self.cfg.nn.early_stopping:
                 self.early_stopping(val_loss, self.model)
                 if self.early_stopping.early_stop:
@@ -838,12 +1186,28 @@ class NeuralNetworkActions():
                     self.early_stopping.save_checkpoint(val_loss, self.model)
                     break
 
+        # Final save if needed
         if self.early_stopping.early_stop == True or (epoch + 1) % save_iteration != 0:
-            name = f"{self.cfg.model.model_flag}{self.cfg.nn.type}_{self.cfg.time}_{epoch+1}_{self.data_loader.training_shape}_{self.data_loader.training_col_shape}_{self.data_loader.validation_shape}_{self.cfg.dataset.transform_input}_{self.cfg.dataset.transform_output}_{self.weight_data}_{self.weight_dt}_{self.weight_pinn}_{self.weight_pinn_ic}_{self.cfg.nn.weighting.update_weight_method}.pth"
+            name = (f"{self.cfg.model.model_flag}{self.cfg.nn.type}_{self.cfg.time}_{epoch+1}_"
+                    f"{self.data_loader.training_shape}_{self.data_loader.training_col_shape}_"
+                    f"{self.data_loader.validation_shape}_{self.cfg.dataset.transform_input}_"
+                    f"{self.cfg.dataset.transform_output}_{self.weight_data}_{self.weight_dt}_"
+                    f"{self.weight_pinn}_{self.weight_pinn_ic}_{self.cfg.nn.weighting.update_weight_method}.pth")
             self.save_model(os.path.join(folder_name, name))
-        self.final_name = os.path.join(folder_name, f"{self.cfg.model.model_flag}{self.cfg.nn.type}_{self.cfg.time}_{epoch+1}_{self.data_loader.training_shape}_{self.data_loader.training_col_shape}_{self.data_loader.validation_shape}_{self.cfg.dataset.transform_input}_{self.cfg.dataset.transform_output}_{self.weight_data}_{self.weight_dt}_{self.weight_pinn}_{self.weight_pinn_ic}_{self.cfg.nn.weighting.update_weight_method}")
-        total_test_loss =  self.test_model(0,500,wandb_run)
-        return 
+
+        self.final_name = os.path.join(
+            folder_name,
+            f"{self.cfg.model.model_flag}{self.cfg.nn.type}_{self.cfg.time}_{epoch+1}_"
+            f"{self.data_loader.training_shape}_{self.data_loader.training_col_shape}_"
+            f"{self.data_loader.validation_shape}_{self.cfg.dataset.transform_input}_"
+            f"{self.cfg.dataset.transform_output}_{self.weight_data}_{self.weight_dt}_"
+            f"{self.weight_pinn}_{self.weight_pinn_ic}_{self.cfg.nn.weighting.update_weight_method}"
+        )
+
+        total_test_loss = self.test_model(0, 500, wandb_run)
+        return
+
+    
     
     def test_model(self, starting_traj=0, total_traj=1, run=None):
         """
@@ -858,12 +1222,16 @@ class NeuralNetworkActions():
         sample_per_traj = int(self.data_loader.sample_per_traj)
 
         x_test,y_test = self.data_loader.define_test_data(starting_traj,sample_per_traj,total_traj)
+        x_test = x_test.to(self.device, dtype=self.dtype)
+        y_test = y_test.to(self.device, dtype=self.dtype)
+
         self.model.eval()
-        y_pred = self.forward_pass(x_test)
-        test_loss = self.criterion(y_pred, y_test)
+        with torch.no_grad():
+            y_pred = self.forward_pass(x_test)
+            test_loss = self.criterion(y_pred, y_test)
+            test_loss_mae = self.criterion_mae(y_pred, y_test)
         print("Total test trajectories",total_traj)
         print(f'Loss: {test_loss.item():.8f}')
-        test_loss_mae = self.criterion_mae(y_pred, y_test)
         print(f'MAE Loss: {test_loss_mae.item():.8f}')
         total_trainable_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
         print('Total trainable parameters',total_trainable_params)
@@ -1035,6 +1403,82 @@ class NeuralNetworkActions():
 
         model_data = torch.load(model_path)
         self.model.load_state_dict(model_data['model_state_dict'])
+        self.model.to(self.device, dtype=self.dtype)     # <- ensure float64 now
+        return None
+
+
+    def load_model_2(self, name=None):
+        """
+        Load neural network model weights from the model_dir.
+    
+        Args:
+            name (str | None): checkpoint filename or relative path. If None,
+                               the first model inside 'data_dt_pinn_ic' is used,
+                               otherwise falls back to the first entry in model_dir.
+        """
+        model_dir = self.cfg.dirs.model_dir
+        preferred_subdir = "data_dt_pinn_ic"
+    
+        if not os.path.isdir(model_dir) or len(os.listdir(model_dir)) == 0:
+            raise Exception("No model found in the model_dir, please correct path and name of the model from the bucket first")
+    
+        model_path = None
+    
+        if name is None:
+            # 1) Prefer the first model *inside* ./data_dt_pinn_ic (search recursively)
+            preferred_dir = os.path.join(model_dir, preferred_subdir)
+            if os.path.isdir(preferred_dir):
+                # Look for common checkpoint extensions first
+                patterns = ("*.pth", "*.pt", "*.ckpt", "*.bin", "*.tar")
+                candidates = []
+                for pat in patterns:
+                    candidates.extend(glob.glob(os.path.join(preferred_dir, "**", pat), recursive=True))
+    
+                # If none found by extension, fall back to the first file we can find
+                if not candidates:
+                    for root, _, files in os.walk(preferred_dir):
+                        files = [f for f in sorted(files) if f != ".gitkeep"]
+                        if files:
+                            candidates = [os.path.join(root, files[0])]
+                            break
+    
+                if candidates:
+                    candidates.sort()
+                    model_path = candidates[0]
+    
+            # 2) If the preferred subdir didn't yield anything, fall back to original logic
+            if model_path is None:
+                entries = [e for e in sorted(os.listdir(model_dir)) if e != ".gitkeep"]
+                if not entries:
+                    raise Exception("No model found in the model_dir, please correct path and name of the model from the bucket first")
+                name = entries[0]
+                model_path = os.path.join(model_dir, name)
+    
+            print("load model:", os.path.relpath(model_path, model_dir))
+    
+        else:
+            # Respect explicit name; allow either relative to model_dir or to the preferred subdir
+            direct_candidate = os.path.join(model_dir, name)
+            subdir_candidate = os.path.join(model_dir, preferred_subdir, name)
+    
+            if os.path.exists(direct_candidate):
+                model_path = direct_candidate
+            elif os.path.exists(subdir_candidate):
+                model_path = subdir_candidate
+            else:
+                # As a convenience, also allow recursive match inside the preferred subdir
+                matches = glob.glob(os.path.join(model_dir, preferred_subdir, "**", name), recursive=True)
+                if matches:
+                    model_path = sorted(matches)[0]
+    
+            if model_path is None or not os.path.exists(model_path):
+                raise Exception("No model found in the model_dir, please correct path and name of the model from the bucket first")
+    
+            print("load model:", os.path.relpath(model_path, model_dir))
+    
+        model_data = torch.load(model_path, map_location="cpu")
+        self.model.load_state_dict(model_data["model_state_dict"])
+        self.model.to(self.device, dtype=self.dtype)     # <- ensure float64 now
         return None
 
 

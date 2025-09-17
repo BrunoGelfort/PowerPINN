@@ -162,17 +162,17 @@ class SynchronousMachineModels():
         # Sauer-Pai model written separately
         
         if self.model_flag == "sauerpai1":
-            (delta, omega, e_q, e_d, psi__d, psi__q, vf, vinfty, Xline) = x
-    
+            (delta, omega, e_q, e_d, psi__d, psi__q, vf, vinfty, vinftyang, Xline, Rline) = x
+
         if isinstance(delta, torch.Tensor):
             # --- TORCH version (NN learning, back/fwd prop.) ---
-            vf_min = -4.0
-            vf_max = 4.0
+            vrefff = 1.03
+            vf_min = -40.0
+            vf_max = 40.0
             vf_limited = torch.clamp(vf, min=vf_min, max=vf_max)
-    
-            thetaref = torch.tensor(0.0, device=vinfty.device, dtype=vinfty.dtype)
-            vx_inf = vinfty * torch.cos(thetaref)
-            vy_inf = vinfty * torch.sin(thetaref)
+
+            vx_inf = vinfty * torch.cos(vinftyang)
+            vy_inf = vinfty * torch.sin(vinftyang)
     
             gamma_d1 = (self.X__d - self.Xl)/(self.X_d - self.Xl)
             gamma_q1 = (self.X__q - self.Xl)/(self.X_q - self.Xl)
@@ -196,20 +196,20 @@ class SynchronousMachineModels():
             A[:, 2, 4] = 1.0
             A[:, 3, 3] = self.X__q
             A[:, 3, 5] = 1.0
-            A[:, 4, 0] = -sin_d.squeeze(-1)
-            A[:, 4, 1] = -cos_d.squeeze(-1)
-            A[:, 4, 2] = (Xline * cos_d).squeeze(-1)
-            A[:, 4, 3] = (-Xline * sin_d).squeeze(-1)
-            A[:, 5, 0] = cos_d.squeeze(-1)
-            A[:, 5, 1] = -sin_d.squeeze(-1)
-            A[:, 5, 2] = (Xline * sin_d).squeeze(-1)
-            A[:, 5, 3] = (Xline * cos_d).squeeze(-1)
+            A[:, 4, 0] = cos_d.squeeze(-1)
+            A[:, 4, 1] = -sin_d.squeeze(-1)
+            A[:, 4, 2] = (-Rline*cos_d + Xline*sin_d).squeeze(-1)
+            A[:, 4, 3] = (Rline*sin_d + Xline*cos_d).squeeze(-1)
+            A[:, 5, 0] = sin_d.squeeze(-1)
+            A[:, 5, 1] = cos_d.squeeze(-1)
+            A[:, 5, 2] = (-Rline*sin_d - Xline*cos_d).squeeze(-1)
+            A[:, 5, 3] = (-Rline*cos_d + Xline * sin_d).squeeze(-1)    
     
             b = torch.zeros((batch_size, 6), device=delta.device)
             b[:, 2] = (gamma_d1 * e_q + (1 - gamma_d1) * psi__d).squeeze(-1)
             b[:, 3] = (-gamma_q1 * e_d + (1 - gamma_q1) * psi__q).squeeze(-1)
-            b[:, 4] = -vy_inf.squeeze(-1)
-            b[:, 5] = vx_inf.squeeze(-1)
+            b[:, 4] = vx_inf.squeeze(-1)
+            b[:, 5] = vy_inf.squeeze(-1)
     
             solution = torch.linalg.solve(A, b)
             vd, vq, id, iq, psid, psiq = [solution[:, i:i+1] for i in range(6)]
@@ -220,22 +220,24 @@ class SynchronousMachineModels():
             ddeltadt = (omega - 1) * 2 * np.pi * 60
             domegadt = (self.P_m - Pe - self.D * (omega - 1)) / (2 * self.H)
             de_qdt = (-e_q - (self.Xd - self.X_d) * (-gamma_d2 * psi__d + gamma_d1 * id + gamma_d2 * e_q) + vf_limited) / self.T_d0
-            de_ddt = (-e_d + (self.Xq - self.X_q) * (-gamma_q2 * psi__q + gamma_q1 * iq - gamma_d2 * e_d)) / self.T_q0
+            de_ddt = (-e_d + (self.Xq - self.X_q) * (-gamma_q2 * psi__q + gamma_q1 * iq - gamma_q2 * e_d)) / self.T_q0
             dpsi__ddt = (-psi__d + e_q - (self.X_d - self.Xl) * id) / self.T__d0
             dpsi__qdt = (-psi__q - e_d - (self.X_q - self.Xl) * iq) / self.T__q0
-            dvfdt = self.KA * (vinfty - vt)
+            dvfdt = self.KA * (vrefff - vt)
             dvinftydt = 0
+            dvinftyangdt = 0
             dxlinedt = 0
+            drlinedt = 0
     
         else:
             # --- NUMPY version (dataset creation) ---
-            vf_min = -4.0
-            vf_max = 4.0
+            vrefff = 1.03
+            vf_min = -40.0
+            vf_max = 40.0
             vf_limited = np.clip(vf, vf_min, vf_max)
     
-            thetaref = 0.0
-            vx_inf = vinfty * np.cos(thetaref)
-            vy_inf = vinfty * np.sin(thetaref)
+            vx_inf = vinfty * np.cos(vinftyang)
+            vy_inf = vinfty * np.sin(vinftyang)
     
             gamma_d1 = (self.X__d - self.Xl)/(self.X_d - self.Xl)
             gamma_q1 = (self.X__q - self.Xl)/(self.X_q - self.Xl)
@@ -250,16 +252,16 @@ class SynchronousMachineModels():
                 [0, 1, 0, self.Ra, -1, 0],
                 [0, 0, self.X__d, 0, 1, 0],
                 [0, 0, 0, self.X__q, 0, 1],
-                [-sin_d, -cos_d, Xline*cos_d, -Xline*sin_d, 0, 0],
-                [cos_d, -sin_d, Xline*sin_d, Xline*cos_d, 0, 0]
+                [cos_d, -sin_d, -Rline*cos_d + Xline*sin_d, Rline*sin_d + Xline*cos_d, 0, 0], 
+                [sin_d, cos_d, -Rline*sin_d - Xline*cos_d, -Rline*cos_d + Xline*sin_d, 0, 0]
             ])    
             b = np.array([
                 0,
                 0,
                 gamma_d1 * e_q + (1 - gamma_d1) * psi__d,
                 -gamma_q1 * e_d + (1 - gamma_q1) * psi__q,
-                -vy_inf,
-                vx_inf
+                vx_inf,
+                vy_inf
             ])
     
             [vd, vq, id, iq, psid, psiq] = np.linalg.solve(A, b)
@@ -269,14 +271,16 @@ class SynchronousMachineModels():
             ddeltadt = (omega - 1) * 2 * np.pi * 60
             domegadt = (self.P_m - Pe - self.D * (omega - 1)) / (2 * self.H)
             de_qdt = (-e_q - (self.Xd - self.X_d) * (-gamma_d2 * psi__d + gamma_d1 * id + gamma_d2 * e_q) + vf_limited) / self.T_d0
-            de_ddt = (-e_d + (self.Xq - self.X_q) * (-gamma_q2 * psi__q + gamma_q1 * iq - gamma_d2 * e_d)) / self.T_q0
+            de_ddt = (-e_d + (self.Xq - self.X_q) * (-gamma_q2 * psi__q + gamma_q1 * iq - gamma_q2 * e_d)) / self.T_q0
             dpsi__ddt = (-psi__d + e_q - (self.X_d - self.Xl) * id) / self.T__d0
             dpsi__qdt = (-psi__q - e_d - (self.X_q - self.Xl) * iq) / self.T__q0
-            dvfdt = self.KA * (vinfty - vt)
+            dvfdt = self.KA * (vrefff - vt)
             dvinftydt = 0
+            dvinftyangdt = 0
             dxlinedt = 0
+            drlinedt = 0
 
-        return [ddeltadt, domegadt, de_qdt, de_ddt, dpsi__ddt, dpsi__qdt, dvfdt, dvinftydt, dxlinedt]
+        return [ddeltadt, domegadt, de_qdt, de_ddt, dpsi__ddt, dpsi__qdt, dvfdt, dvinftydt, dvinftyangdt, dxlinedt, drlinedt]
         
         
         
