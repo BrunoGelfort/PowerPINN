@@ -5,7 +5,7 @@
 #BSUB -n 4
 #BSUB -W 12:00
 #BSUB -R "span[hosts=1]"
-#BSUB -R "rusage[mem=64GB]"
+#BSUB -R "rusage[mem=90GB]"
 #BSUB -o logs/%J.out
 #BSUB -e logs/%J.err
 
@@ -17,8 +17,6 @@ nvidia-smi
 #module swap cuda/12.1
 
 source ../miniconda3/bin/activate
-
-#export PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:128,garbage_collection_threshold:0.9,expandable_segments:true"
 
 #python create_dataset_d.py
 python test_sweep.py

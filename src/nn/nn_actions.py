@@ -806,7 +806,7 @@ class NeuralNetworkActions():
         X_q  = torch.as_tensor(0.55,  device=device, dtype=dtype)
         X__q = torch.as_tensor(0.25,  device=device, dtype=dtype)
         Ra   = torch.as_tensor(0.0025, device=device, dtype=dtype)
-        # T_do, T__do, T_qo, T__qo omitted since unused in this linear solve
+        # T_do, T__do, T_qo, T__qo not used
     
         # Infinite bus angle assumed zero
         # (vx_inf = Vinfty * cos(0) = Vinfty, vy_inf = 0)
