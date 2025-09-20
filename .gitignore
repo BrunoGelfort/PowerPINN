@@ -10,3 +10,7 @@ logs/
 .mypy_cache/
 .ruff_cache/
 
+
+# Visual Studio workspace
+.vs/
+*.vsidx

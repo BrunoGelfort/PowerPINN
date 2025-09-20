@@ -8,8 +8,8 @@ modelling_method : True # Modelling approach to be followed, ddelta = omega or d
 seed : 37 # Seed for reproducibility
 
 model:
-  model_flag : "sauerpai1" # Choose between "SM_IB" or "SM4" or "SM_AVR" or "SM_AVR_GOV" or "SM6"
-  machine_num : 8 # Set of machine parameters to be used
+  model_flag : "SM6_IB_AVR_bruno" # Choose between "SM_IB" or "SM4" or "SM_AVR" or "SM_AVR_GOV" or "SM6"
+  machine_num : 9 # Set of machine parameters to be used
   init_condition_bounds : 1 # Final number of set of initial conditions for the collocation points to be used
   sampling: "Lhs" # Choose between "Lhs" or "Linear" or "Random" for sampling the initial conditions for collocation points
   focus_frac: 0.75   # (optional if sampling: "Focused") dial how concentrated it is

@@ -29,3 +29,7 @@
 - name: "sauerpai1"
   keys: ["delta", "omega", "e_q", "e_d", "psi__d", "psi__q", "vf", "vinfty", "vinftyang", "Xline", "Rline"]
   full_name: "Synchronous Machine (Sauer-Pai) with 6 states, simple Automatic Voltage Regulator"
+
+- name: "SM6_IB_AVR_bruno"
+  keys: ["delta", "omega", "E_d_dash", "E_q_dash", "psi_d_pp", "psi_q_pp", "V_inf", "theta_inf", "V_r", "E_f"]
+  full_name: "Synchronous Machine (Sauer-Pai) with 6 states, Automatic Voltage Regulator type 1 and Infinite Bus (Bruno)" 

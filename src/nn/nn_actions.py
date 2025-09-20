@@ -764,113 +764,126 @@ class NeuralNetworkActions():
             return torch.mean(torch.stack(loss_list)), loss_list
 
     
-
     def currents_from_states(self, states: torch.Tensor):
         """
-        Solve for (vd, vq, id, iq, psid, psiq) from synchronous machine states,
-        and return (id, iq).
-    
-        states shape: (B, 9) or (9,)
-          Order: (delta, omega, e_q, e_d, psi__d, psi__q, vf, Vinfty, Vinftyang, Xline)
+        Solve the SM6_IB_AVR_bruno algebraic block for (vd, vq, id, iq, psi_d, psi_q)
+        from batched states and return (id, iq).
+
+        States shape: (B, 10) or (10,)
+          Order (bruno model):
+            [0] delta
+            [1] omega            (unused here)
+            [2] E_d_dash         (e'_d)
+            [3] E_q_dash         (e'_q)
+            [4] psi_d_pp         (psi''_d)
+            [5] psi_q_pp         (psi''_q)
+            [6] V_inf            (infinite bus magnitude)
+            [7] theta_inf        (infinite bus angle)
+            [8] V_r              (unused here)
+            [9] E_f              (unused here)
+
         Returns:
-          id, iq with shape (B,)
+          currents: Tensor (B, 2) with columns [id, iq]
         """
         if not isinstance(states, torch.Tensor):
             raise TypeError("Input must be torch.Tensor")
-    
-        # Ensure 2D (B, 9)
+
+        # Ensure 2D (B, 10)
         if states.ndim == 1:
             states = states.unsqueeze(0)
         B = states.size(0)
         device, dtype = states.device, states.dtype
-    
-        # Extract variables
-        delta   = states[:, 0]
-        omega   = states[:, 1]    # kept for completeness (unused below)
-        e_q     = states[:, 2]
-        e_d     = states[:, 3]
-        psi_dd  = states[:, 4]    # psi__d
-        psi_qq  = states[:, 5]    # psi__q
-        vf      = states[:, 6]    # same, unused
-        Vinfty  = states[:, 7]
-        Vinftyang  = states[:, 8]
-        Xline   = states[:, 9]
-        Rline   = states[:, 10]
-    
-        # Parameters as tensors on the right device/dtype
+
+        # Unpack according to new model
+        delta     = states[:, 0]
+        # omega   = states[:, 1]   # unused here
+        E_d_dash  = states[:, 2]
+        E_q_dash  = states[:, 3]
+        psi_d_pp  = states[:, 4]
+        psi_q_pp  = states[:, 5]
+        V_inf     = states[:, 6]
+        theta_inf = states[:, 7]
+        # V_r     = states[:, 8]   # unused
+        # E_f     = states[:, 9]   # unused
+
+        # Parameters on correct device/dtype
+        Ra   = torch.as_tensor(0.0025,   device=device, dtype=dtype)
         Xl   = torch.as_tensor(0.2,   device=device, dtype=dtype)
-        Xd   = torch.as_tensor(1.8,   device=device, dtype=dtype)
-        X_d  = torch.as_tensor(0.3,   device=device, dtype=dtype)
-        X__d = torch.as_tensor(0.25,  device=device, dtype=dtype)
-        Xq   = torch.as_tensor(1.7,   device=device, dtype=dtype)
+        #Xd   = torch.as_tensor(1.8,   device=device, dtype=dtype) # not used
+        X_d  = torch.as_tensor(0.3,  device=device, dtype=dtype)
+        X__d = torch.as_tensor(0.25, device=device, dtype=dtype)
+        #Xq   = torch.as_tensor(1.7,   device=device, dtype=dtype) # not used
         X_q  = torch.as_tensor(0.55,  device=device, dtype=dtype)
-        X__q = torch.as_tensor(0.25,  device=device, dtype=dtype)
-        Ra   = torch.as_tensor(0.0025, device=device, dtype=dtype)
-        # T_do, T__do, T_qo, T__qo not used
-    
-        # Infinite bus angle assumed zero
-        # (vx_inf = Vinfty * cos(0) = Vinfty, vy_inf = 0)
-        vx_inf = Vinfty * torch.cos(Vinftyang)
-        vy_inf = Vinfty * torch.sin(Vinftyang)
-    
-        # Gammas
+        X__q = torch.as_tensor(0.25, device=device, dtype=dtype)
+
+        Rline = torch.as_tensor(0.05220049160809673, device=device, dtype=dtype)
+        Xline = torch.as_tensor(0.10021371065042028, device=device, dtype=dtype)
+
+        # Infinite bus in xy components
+        vx_inf = V_inf * torch.cos(theta_inf)
+        vy_inf = V_inf * torch.sin(theta_inf)
+
+        # Sauer–Pai gammas (Milano 15.15)
         gamma_d1 = (X__d - Xl) / (X_d - Xl)
         gamma_q1 = (X__q - Xl) / (X_q - Xl)
-    
+
         # Trig
-        cos_d = torch.cos(delta)
-        sin_d = torch.sin(delta)
-    
-        # Build A: (B, 6, 6)
+        cosd = torch.cos(delta)
+        sind = torch.sin(delta)
+
+        # Build A: (B, 6, 6) for unknowns [vd, vq, id, iq, psi_d, psi_q]
         A = states.new_zeros((B, 6, 6))
-        A[:, 0, 0] = 1.0
-        A[:, 0, 2] = Ra
-        A[:, 0, 5] = 1.0
-    
-        A[:, 1, 1] = 1.0
-        A[:, 1, 3] = Ra
-        A[:, 1, 4] = -1.0
-    
-        A[:, 2, 2] = X__d
-        A[:, 2, 4] = 1.0
-    
-        A[:, 3, 3] = X__q
-        A[:, 3, 5] = 1.0
-    
-        A[:, 4, 0] = cos_d
-        A[:, 4, 1] = -sin_d
-        A[:, 4, 2] =  -Rline*cos_d + Xline*sin_d
-        A[:, 4, 3] =  Rline*sin_d + Xline*cos_d
-    
-        A[:, 5, 0] =  sin_d
-        A[:, 5, 1] =  cos_d
-        A[:, 5, 2] = -Rline*sin_d - Xline*cos_d
-        A[:, 5, 3] =  Rline*cos_d + Xline*sin_d
-    
+
+        # (1) 0 = Ra*id + psi_q + vd
+        A[:, 0, 0] = 1.0         # vd
+        A[:, 0, 2] = Ra          # id
+        A[:, 0, 5] = 1.0         # psi_q
+
+        # (2) 0 = Ra*iq - psi_d + vq
+        A[:, 1, 1] = 1.0         # vq
+        A[:, 1, 3] = Ra          # iq
+        A[:, 1, 4] = -1.0        # psi_d
+
+        # (3) network x-axis: cosd*vd - sind*vq + (-Rline*cosd+Xline*sind)*id + (Rline*sind+Xline*cosd)*iq = v_inf_x
+        A[:, 2, 0] = cosd
+        A[:, 2, 1] = -sind
+        A[:, 2, 2] = -Rline * cosd + Xline * sind
+        A[:, 2, 3] =  Rline * sind + Xline * cosd
+
+        # (4) network y-axis: sind*vd + cosd*vq + (-Rline*sind - Xline*cosd)*id + (-Rline*cosd + Xline*sind)*iq = v_inf_y
+        A[:, 3, 0] =  sind
+        A[:, 3, 1] =  cosd
+        A[:, 3, 2] = -Rline * sind - Xline * cosd
+        A[:, 3, 3] = -Rline * cosd + Xline * sind
+
+        # (5) id = (gamma_d1*E'_q - psi_d + (1-gamma_d1)*psi''_d) / X''_d  ->  X''_d * id + psi_d = gamma_d1*E'_q + (1-gamma_d1)*psi''_d
+        A[:, 4, 2] = X__d
+        A[:, 4, 4] = 1.0
+
+        # (6) iq = (-gamma_q1*E'_d - psi_q + (1-gamma_q1)*psi''_q) / X''_q ->  X''_q * iq + psi_q = -gamma_q1*E'_d + (1-gamma_q1)*psi''_q
+        A[:, 5, 3] = X__q
+        A[:, 5, 5] = 1.0
+
         # Build b: (B, 6)
         b = states.new_zeros((B, 6))
-        b[:, 2] = gamma_d1 * e_q + (1.0 - gamma_d1) * psi_dd
-        b[:, 3] = -gamma_q1 * e_d + (1.0 - gamma_q1) * psi_qq
-        b[:, 4] = vx_inf
-        b[:, 5] = vy_inf
-    
-        # Optional: small Tikhonov for numerical stability
+        b[:, 2] = vx_inf
+        b[:, 3] = vy_inf
+        b[:, 4] = gamma_d1 * E_q_dash + (1.0 - gamma_d1) * psi_d_pp
+        b[:, 5] = -gamma_q1 * E_d_dash + (1.0 - gamma_q1) * psi_q_pp
+
+        # Optional Tikhonov regularization
         eps = getattr(self, "solve_regularization", 0.0)
         if eps and eps > 0:
             I = torch.eye(6, device=device, dtype=dtype).unsqueeze(0)  # (1,6,6)
             A = A + eps * I
-    
-        # Solve (batched). torch.linalg.solve expects (B, n, n) and (B, n, k)
+
+        # Solve A * y = b (batched)
         sol = torch.linalg.solve(A, b.unsqueeze(-1)).squeeze(-1)  # (B, 6)
-    
-        # Unpack
-        # vd = sol[:, 0]; vq = sol[:, 1]
+
+        # Extract currents
         id_ = sol[:, 2]
         iq_ = sol[:, 3]
-        # psid = sol[:, 4]; psiq = sol[:, 5]
-    
         currents = torch.stack((id_, iq_), dim=-1)  # (B, 2) = [id, iq]
-        
         return currents
 
         

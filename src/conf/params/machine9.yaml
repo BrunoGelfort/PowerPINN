@@ -1,0 +1,23 @@
+D: 0
+H: 6.5      # in machine base (900 MVA)
+P_m: 7      # in system base (100 MVA) 
+Ra: 0.0025
+Xl: 0.2     # leakage reactance
+Xd: 1.8     # direct axis reactance
+X_d: 0.3    # transient direct axis reactance
+X__d: 0.25  # subtransient direct axis reactance
+Xq: 1.7     # quadrature ...etc
+X_q: 0.55
+X__q: 0.25
+T_d0: 8.0
+T__d0: 0.03
+T_q0: 0.4
+T__q0: 0.05
+K_A: 60     # AVR gain
+T_A: 0.05   # AVR time constant
+T_E: 0.5    # AVR time constant
+Xline: 0.10021371065042028 # in system base (100 MVA)
+Rline: 0.05220049160809673 # in system base (100 MVA)
+S_base_sys: 100     # MVA
+S_base_mach: 900    # MVA
+Vref: 1.03

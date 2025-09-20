@@ -306,11 +306,12 @@ class ODE_modelling():
         init_condition_table = []   
         for k in range(len(set_of_values)):
             init_condition_table = self.append_element_set(init_condition_table, set_of_values[k], iterations[k], steady_states[k])
-            
-        #                                            delta_0, wNpu,              e_q_0,              e_d_0,           psi__d_0,            psi__q_0,               vf_0,               vinf,             vinfang,               Xline,               Rline
-        # Manually append the steady-state initial condition 100 times
+
+        # Manually append the steady-state initial condition 200 times            
+        # delta0, omega, #omega0, E_d_p0, E_q_p0, psi_d_pp0, psi_q_pp0, V_inf0, V_inf, theta_inf0, _V_r0, _E_f0
         for mn in range(200):
-            init_condition_table.append([-0.3412215716535727,  1.0, 2.4477800618885985, 0.6684413730853114, 1.7472302990561304, -0.8718800518504062, 12.956026504375625, 0.7681942270898043, -0.8702610584883272, 0.10021371065042028, 0.05220049160809673])
+            init_condition_table.append([-0.44528648,  1.0000000,  0.5990312 ,  0.63411118,  0.57252802,
+                                            -0.78134533,  0.97276872, -0.06713069,  1.55785647,  1.55785777])
             
         return init_condition_table
 

@@ -1,0 +1,10 @@
+- {name: delta, range: [-0.4, 0.5], iterations: 1, steady_state:  -0.44528648} #4
+- {name: omega, range: [0.995, 1.005], iterations: 1, steady_state: 1.0} #3
+- {name: E_d_dash, range: [0.3, 0.8], iterations: 1, steady_state: 0.5990312} #3
+- {name: E_q_dash, range: [0.3, 0.8], iterations: 1, steady_state:  0.63411118}#3
+- {name: psi_d_pp, range: [0.3, 0.8], iterations: 1, steady_state:  0.57252802}#3
+- {name: psi_q_pp, range: [-1, -0.6], iterations: 1, steady_state: -0.78134533}#3
+- {name: V_inf, range: [0.9, 1], iterations: 1, steady_state:  0.97276872}#4
+- {name: theta_inf, range: [-0.1, -0.02], iterations: 1, steady_state: -0.06713069}#5
+- {name: V_r, range: [1.4, 1.65], iterations: 1, steady_state: 1.55785647}#6
+- {name: E_f, range: [1.4, 1.65], iterations: 1, steady_state: 1.55785777}
