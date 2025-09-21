@@ -14,3 +14,5 @@ logs/
 # Visual Studio workspace
 .vs/
 *.vsidx
+gitubkey
+gitubkey.pub

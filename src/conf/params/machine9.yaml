@@ -13,11 +13,12 @@ T_d0: 8.0
 T__d0: 0.03
 T_q0: 0.4
 T__q0: 0.05
-K_A: 60     # AVR gain
-T_A: 0.05   # AVR time constant
-T_E: 0.5    # AVR time constant
+#K_p: 60     # AVR gain
+#K_i: 0.05   # AVR time constant
+#T_E: 0.5    # AVR time constant
+Kexc_simple: 10  # Simple AVR gain
 Xline: 0.10021371065042028 # in system base (100 MVA)
-Rline: 0.05220049160809673 # in system base (100 MVA)
+Rline: 0  #0.05220049160809673 # in system base (100 MVA)
 S_base_sys: 100     # MVA
 S_base_mach: 900    # MVA
 Vref: 1.03

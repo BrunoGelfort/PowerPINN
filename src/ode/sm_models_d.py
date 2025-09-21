@@ -48,7 +48,7 @@ class SynchronousMachineModels():
         if self.model_flag=="SM6_IB_AVR_bruno":
             for param in ["D", "H", "P_m", "Ra", "Xl", "Xd", "X_d", "X__d", 
                           "Xq", "X_q", "X__q", "T_d0", "T__d0", "T_q0", "T__q0", 
-                          "K_A", "T_A", "T_E", "Xline", "Rline", "S_base_sys", "S_base_mach", "Vref"]:
+                          "Kexc_simple", "Xline", "Rline", "S_base_sys", "S_base_mach", "Vref"]: #  "K_p", "K_i", "T_E"
                 setattr(self, param, getattr(machine_params, param))
             # Convert line and power parameters from network base to machine base
             if hasattr(self, 'Rline'):
@@ -298,11 +298,10 @@ class SynchronousMachineModels():
             E_d_dash, E_q_dash: d-q transient emfs (pu)
             psi_d_pp, psi_q_pp: d-q subtransient fluxes (pu)
             V_t: terminal voltage magnitude (pu)
-            V_r: AVR state (pu)
-            E_f: field voltage (pu)
+            E_f: field voltage (and simplified integrator) (pu)
             """
             (delta, omega, E_d_dash, E_q_dash,
-            psi_d_pp, psi_q_pp, V_inf, theta_inf, V_r, E_f) = x
+            psi_d_pp, psi_q_pp, V_inf, theta_inf,E_f) = x
 
             # Solve 6 algebraic states all at once
             V_d, V_q, I_d, I_q, psi_d, psi_q = self._algebraic_block(
@@ -332,15 +331,17 @@ class SynchronousMachineModels():
 
             # AVR dynamics - simple model 1 
             V_t = np.sqrt(V_d**2 + V_q**2) if not(isinstance(V_d, torch.Tensor)) else torch.sqrt(V_d**2 + V_q**2)
-            dV_r_dt = (self.K_A * (self.Vref - V_t) - V_r) / self.T_A
-            dE_f_dt = (V_r - E_f) / self.T_E
+            #error = self.Vref - V_t
+            #dz_dt = self.K_i * error
+            #dE_f_dt = ((self.K_p*error + z) - E_f) / self.T_E
+            dE_f_dt = self.Kexc_simple*(self.Vref - V_t)
 
             # Infinite bus voltage is constant
             dV_inf_dt = 0.0
             dtheta_inf_dt = 0.0
 
             return [ddelta_dt, domega_dt, dE_d_dash_dt, dE_q_dash_dt, 
-                dpsi_d_pp_dt, dpsi_q_pp_dt, dV_inf_dt, dtheta_inf_dt, dV_r_dt, dE_f_dt]
+                dpsi_d_pp_dt, dpsi_q_pp_dt, dV_inf_dt, dtheta_inf_dt, dE_f_dt]
 
 
         
