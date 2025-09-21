@@ -2,6 +2,10 @@
   keys: ["theta", "omega", "E_d_dash", "E_q_dash"]
   full_name: "Synchronous Machine with Infinite Bus"
 
+- name: "SM_two_axis_bruno"
+  keys: ["delta", "omega", "E_d_dash", "E_q_dash", "V_inf", "theta_inf", "E_f"]
+  full_name: "Two-axis Synchronous Machine, extremely simplified AVR and infinite bus (Bruno)"
+
 - name: "SM4"
   keys: ["theta", "omega", "E_d_dash", "E_q_dash"]
   full_name: "Synchronous Machine with 4 states"
@@ -32,4 +36,4 @@
 
 - name: "SM6_IB_AVR_bruno"
   keys: ["delta", "omega", "E_d_dash", "E_q_dash", "psi_d_pp", "psi_q_pp", "V_inf", "theta_inf", "E_f"]
-  full_name: "Synchronous Machine (Sauer-Pai) with 6 states, Automatic Voltage Regulator type 1 and Infinite Bus (Bruno)" 
+  full_name: "Synchronous Machine (Sauer-Pai) with 6 states, extremely simplified AVR and Infinite Bus (Bruno)" 

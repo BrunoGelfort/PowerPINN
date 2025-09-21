@@ -1,3 +1,4 @@
+# BRUNO's model for 6th order SP 
 D: 0
 H: 6.5      # in machine base (900 MVA)
 P_m: 7      # in system base (100 MVA) 

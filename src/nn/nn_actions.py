@@ -767,125 +767,61 @@ class NeuralNetworkActions():
     
     def currents_from_states(self, states: torch.Tensor):
         """
-        Solve the SM6_IB_AVR_bruno algebraic block for (vd, vq, id, iq, psi_d, psi_q)
-        from batched states and return (id, iq).
-
-        States shape: (B, 10) or (10,)
-          Order (bruno model):
-            [0] delta
-            [1] omega            (unused here)
-            [2] E_d_dash         (e'_d)
-            [3] E_q_dash         (e'_q)
-            [4] psi_d_pp         (psi''_d)
-            [5] psi_q_pp         (psi''_q)
-            [6] V_inf            (infinite bus magnitude)
-            [7] theta_inf        (infinite bus angle)
-            [8] V_r              (unused here)
-            [9] E_f              (unused here)
-
-        Returns:
-          currents: Tensor (B, 2) with columns [id, iq]
+        compute stator currents (id, iq) from state vector(s).
+    
+        Cases:
+          - If model_flag == "SM6_IB_AVR_bruno", use SynchronousMachineModels._algebraic_block
+            with state order: [delta, omega, E_d', E_q', psi_d'', psi_q'', V_inf, theta_inf, E_f].
+          - If model_flag == "SM_two_axis_bruno", use SynchronousMachineModels._algebraic_block_simple
+            with state order: [delta, omega, E_d', E_q', V_inf, theta_inf, E_f].
+        else, do nothing
         """
         if not isinstance(states, torch.Tensor):
             raise TypeError("Input must be torch.Tensor")
-
-        # Ensure 2D (B, 10)
+    
+        # Ensure 2D (B, N)
         if states.ndim == 1:
             states = states.unsqueeze(0)
         B = states.size(0)
-        device, dtype = states.device, states.dtype
-
-        # Unpack according to new model
-        delta     = states[:, 0]
-        # omega   = states[:, 1]   # unused here
-        E_d_dash  = states[:, 2]
-        E_q_dash  = states[:, 3]
-        psi_d_pp  = states[:, 4]
-        psi_q_pp  = states[:, 5]
-        V_inf     = states[:, 6]
-        theta_inf = states[:, 7]
-        # V_r     = states[:, 8]   # unused
-        # E_f     = states[:, 9]   # unused
-
-        # Parameters on correct device/dtype
-        Ra   = torch.as_tensor(0.0025,   device=device, dtype=dtype)
-        Xl   = torch.as_tensor(0.2,   device=device, dtype=dtype)
-        #Xd   = torch.as_tensor(1.8,   device=device, dtype=dtype) # not used
-        X_d  = torch.as_tensor(0.3,  device=device, dtype=dtype)
-        X__d = torch.as_tensor(0.25, device=device, dtype=dtype)
-        #Xq   = torch.as_tensor(1.7,   device=device, dtype=dtype) # not used
-        X_q  = torch.as_tensor(0.55,  device=device, dtype=dtype)
-        X__q = torch.as_tensor(0.25, device=device, dtype=dtype)
-
-        Rline = torch.as_tensor(0.05220049160809673, device=device, dtype=dtype)
-        Xline = torch.as_tensor(0.10021371065042028, device=device, dtype=dtype)
-
-        # Infinite bus in xy components
-        vx_inf = V_inf * torch.cos(theta_inf)
-        vy_inf = V_inf * torch.sin(theta_inf)
-
-        # Sauer–Pai gammas (Milano 15.15)
-        gamma_d1 = (X__d - Xl) / (X_d - Xl)
-        gamma_q1 = (X__q - Xl) / (X_q - Xl)
-
-        # Trig
-        cosd = torch.cos(delta)
-        sind = torch.sin(delta)
-
-        # Build A: (B, 6, 6) for unknowns [vd, vq, id, iq, psi_d, psi_q]
-        A = states.new_zeros((B, 6, 6))
-
-        # (1) 0 = Ra*id + psi_q + vd
-        A[:, 0, 0] = 1.0         # vd
-        A[:, 0, 2] = Ra          # id
-        A[:, 0, 5] = 1.0         # psi_q
-
-        # (2) 0 = Ra*iq - psi_d + vq
-        A[:, 1, 1] = 1.0         # vq
-        A[:, 1, 3] = Ra          # iq
-        A[:, 1, 4] = -1.0        # psi_d
-
-        # (3) network x-axis: cosd*vd - sind*vq + (-Rline*cosd+Xline*sind)*id + (Rline*sind+Xline*cosd)*iq = v_inf_x
-        A[:, 2, 0] = cosd
-        A[:, 2, 1] = -sind
-        A[:, 2, 2] = -Rline * cosd + Xline * sind
-        A[:, 2, 3] =  Rline * sind + Xline * cosd
-
-        # (4) network y-axis: sind*vd + cosd*vq + (-Rline*sind - Xline*cosd)*id + (-Rline*cosd + Xline*sind)*iq = v_inf_y
-        A[:, 3, 0] =  sind
-        A[:, 3, 1] =  cosd
-        A[:, 3, 2] = -Rline * sind - Xline * cosd
-        A[:, 3, 3] = -Rline * cosd + Xline * sind
-
-        # (5) id = (gamma_d1*E'_q - psi_d + (1-gamma_d1)*psi''_d) / X''_d  ->  X''_d * id + psi_d = gamma_d1*E'_q + (1-gamma_d1)*psi''_d
-        A[:, 4, 2] = X__d
-        A[:, 4, 4] = 1.0
-
-        # (6) iq = (-gamma_q1*E'_d - psi_q + (1-gamma_q1)*psi''_q) / X''_q ->  X''_q * iq + psi_q = -gamma_q1*E'_d + (1-gamma_q1)*psi''_q
-        A[:, 5, 3] = X__q
-        A[:, 5, 5] = 1.0
-
-        # Build b: (B, 6)
-        b = states.new_zeros((B, 6))
-        b[:, 2] = vx_inf
-        b[:, 3] = vy_inf
-        b[:, 4] = gamma_d1 * E_q_dash + (1.0 - gamma_d1) * psi_d_pp
-        b[:, 5] = -gamma_q1 * E_d_dash + (1.0 - gamma_q1) * psi_q_pp
-
-        # Optional Tikhonov regularization
-        eps = getattr(self, "solve_regularization", 0.0)
-        if eps and eps > 0:
-            I = torch.eye(6, device=device, dtype=dtype).unsqueeze(0)  # (1,6,6)
-            A = A + eps * I
-
-        # Solve A * y = b (batched)
-        sol = torch.linalg.solve(A, b.unsqueeze(-1)).squeeze(-1)  # (B, 6)
-
-        # Extract currents
-        id_ = sol[:, 2]
-        iq_ = sol[:, 3]
-        currents = torch.stack((id_, iq_), dim=-1)  # (B, 2) = [id, iq]
-        return currents
+    
+        # ------------------------------------------------------------------
+        # Use the algebraic blocks from SynchronousMachineModels
+        # ------------------------------------------------------------------
+        mf = getattr(self.SynchronousMachineModels, "model_flag", None)
+    
+        if mf == "SM6_IB_AVR_bruno":
+            # states has order: (delta, omega, E_d', E_q', psi_d'', psi_q'', V_inf, theta_inf, E_f)
+            if states.size(1) < 8:
+                raise ValueError("states must have at least 8 columns for SM6_IB_AVR_bruno")
+            delta     = states[:, 0]
+            E_d_dash  = states[:, 2]
+            E_q_dash  = states[:, 3]
+            psi_d_pp  = states[:, 4]
+            psi_q_pp  = states[:, 5]
+            V_inf     = states[:, 6]
+            theta_inf = states[:, 7]
+    
+            # Use the model's algebraic block (keeps dtype/device/batching)
+            _, _, id_, iq_, _, _ = self.SynchronousMachineModels._algebraic_block(
+                delta, E_d_dash, E_q_dash, psi_d_pp, psi_q_pp, V_inf, theta_inf
+            )
+            return torch.stack((id_, iq_), dim=-1)  # (B, 2)
+    
+        if mf == "SM_two_axis_bruno":
+            # states has order: (delta, omega, E_d', E_q', V_inf, theta_inf, E_f)
+            if states.size(1) < 6:
+                raise ValueError("states must have at least 6 columns for SM_two_axis_bruno")
+            delta     = states[:, 0]
+            E_d_dash  = states[:, 2]
+            E_q_dash  = states[:, 3]
+            V_inf     = states[:, 4]
+            theta_inf = states[:, 5]
+    
+            # Use the simpler algebraic block for two-axis model
+            _, _, id_, iq_, _, _ = self.SynchronousMachineModels._algebraic_block_simple(
+                delta, E_d_dash, E_q_dash, V_inf, theta_inf
+            )
+            return torch.stack((id_, iq_), dim=-1)  # (B, 2)
 
         
     def pinn_train2(self, num_of_skip_data_points, num_of_skip_col_points, num_of_skip_val_points, wandb_run=None):
@@ -1155,8 +1091,8 @@ class NeuralNetworkActions():
                       f'Loss_dt: {self.loss_dt_scalar:.4f}, '
                       f'Loss_pinn: {self.loss_pinn_scalar:.4f}, '
                       f'loss_currents: {self.loss_currents_scalar:.4f} , '
-                      f'Loss_pinn_ic: {self.loss_pinn_ic_scalar:.4f}',
-                      val_loss, val_dt_loss)
+                      f'Loss_pinn_ic: {self.loss_pinn_ic_scalar:.4f}')
+                      #val_loss, val_dt_loss)
 
             # Save & log periodically
             save_iteration = 500 if self.cfg.nn.optimizer == "LBFGS" else 10000

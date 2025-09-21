@@ -58,6 +58,19 @@ class SynchronousMachineModels():
                 self.P_m_mach = self.P_m*(self.S_base_sys/self.S_base_mach)
             return
 
+        if self.model_flag == "SM_two_axis_bruno":
+            for param in ["D", "H", "P_m", "Ra", "Xd", "X_d", "Xq", 
+                          "X_q", "T_d0", "T_q0", "Kexc_simple","Xline", 
+                          "Rline", "S_base_sys", "S_base_mach", "Vref"]:
+                setattr(self, param, getattr(machine_params, param))
+            # Convert line and power parameters from network base to machine base
+            if hasattr(self, 'Rline'):
+                self.Rline_mach = self.Rline# * (self.S_base_sys/self.S_base_mach)
+                self.Xline_mach = self.Xline# * (self.S_base_sys/self.S_base_mach)
+            if hasattr(self, 'P_m'):
+                self.P_m_mach = self.P_m*(self.S_base_sys/self.S_base_mach)
+            return
+
         if not(self.model_flag=="SM_IB"):
             for param in ['X_d_dash', 'X_q_dash', 'H', 'D', 'T_d_dash', 'X_d', 'T_q_dash', 'X_q', 'E_fd', 'P_m']:
                 setattr(self, param, getattr(machine_params, param))
@@ -197,12 +210,12 @@ class SynchronousMachineModels():
 
         if not is_torch:
             A = np.array([
-                [1.0, 0.0, ra,  0.0,  0.0, 1.0],
-                [0.0, 1.0, 0.0, ra,  -1.0, 0.0],
-                [cosd, -sind, -Rl*cosd + Xl*sind,  Rl*sind + Xl*cosd, 0.0, 0.0],
-                [sind,  cosd, -Rl*sind - Xl*cosd, -Rl*cosd + Xl*sind, 0.0, 0.0],
-                [0.0,  0.0,  xd_pp, 0.0, 1.0, 0.0],
-                [0.0,  0.0,  0.0,   xq_pp, 0.0, 1.0],
+                [1.0,    0.0,                 ra,                0.0,   0.0, 1.0],
+                [0.0,    1.0,                0.0,                 ra,  -1.0, 0.0],
+                [cosd, -sind, -Rl*cosd + Xl*sind,  Rl*sind + Xl*cosd,   0.0, 0.0],
+                [sind,  cosd, -Rl*sind - Xl*cosd, -Rl*cosd + Xl*sind,   0.0, 0.0],
+                [0.0,    0.0,              xd_pp,                0.0,   1.0, 0.0],
+                [0.0,    0.0,                0.0,              xq_pp,   0.0, 1.0],
             ])
             b = np.array([
                 [0.0],
@@ -276,6 +289,126 @@ class SynchronousMachineModels():
         return vd, vq, id_, iq_, psi_d, psi_q
 
 
+    def _algebraic_block_simple(self, delta, e_d_dash, e_q_dash, v_inf, theta_inf):
+        """
+        Solve simultaneously for [v_d, v_q, i_d, i_q, psi_d, psi_q] using Milano (15.11), (15.30)
+        Follows the Two-Axis model from Milano's table 15.2
+        And the infinite bus line equation converted to dq frame.
+        Works with numpy or torch (keeps dtype/device).
+        """
+        reg_eps = float(getattr(self, "reg_eps", 1e-8))
+        # First, define operations that work both with numpy and torch
+        is_torch = isinstance(delta, torch.Tensor)
+        sin = torch.sin if is_torch else np.sin
+        cos = torch.cos if is_torch else np.cos
+        solve = torch.linalg.solve if is_torch else np.linalg.solve
+
+        Rl, Xl = self.Rline_mach, self.Xline_mach   # Use machine base values
+        ra = self.Ra
+
+        # Use abbreviations for readability
+        sind = sin(delta)
+        cosd = cos(delta)
+
+        v_inf_x = v_inf * cos(theta_inf)
+        v_inf_y = v_inf * sin(theta_inf)
+
+        # Sauer–Pai coefficients (Milano 15.15)
+        xd, xd_p = self.Xd, self.X_d
+        xq, xq_p = self.Xq, self.X_q
+
+        # Build A y = b in the order [vd, vq, id, iq, psi_d, psi_q]
+        #  (1) 0 = ra*id + psi_q + vd
+        #  (2) 0 = ra*iq - psi_d + vq
+        #  (3) (cosd)*vd - (sind)*vq + (-Rl*cosd+Xl*sind)*id + (+Rl*sind+Xl*cosd)*iq = v_inf_x
+        #  (4) (sind)*vd + (cosd)*vq + (-Rl*sind-Xl*cosd)*id + (-Rl*cosd+Xl*sind)*iq = v_inf_y
+        #  (5) e'q = vq + ra*iq + xd_p*id
+        #  (6) e'd = vd + ra*id - xq_p*iq
+
+        if not is_torch:
+            A = np.array([
+                [1.0,    0.0,                 ra,                0.0,   0.0, 1.0],
+                [0.0,    1.0,                0.0,                 ra,  -1.0, 0.0],
+                [cosd, -sind, -Rl*cosd + Xl*sind,  Rl*sind + Xl*cosd,   0.0, 0.0],
+                [sind,  cosd, -Rl*sind - Xl*cosd, -Rl*cosd + Xl*sind,   0.0, 0.0],
+                [ 0.0,   1.0,               xd_p,                 ra,   0.0, 0.0],
+                [ 1.0,   0.0,                 ra,               -xq_p,  0.0, 0.0]
+            ])
+            b = np.array([
+                [0.0],
+                [0.0],
+                [v_inf_x],
+                [v_inf_y],
+                [e_q_dash],
+                [e_d_dash]
+            ])
+            # Add tiny regularization to the diagonal
+            A = A + reg_eps * np.eye(6, dtype=A.dtype)
+            sol = solve(A, b)
+            return sol[0,0], sol[1,0], sol[2,0], sol[3,0], sol[4,0], sol[5,0]
+
+        # else: Path for torch batches
+        # Compute batch shape 
+        tensors = [t for t in [delta, e_d_dash, e_q_dash, v_inf, theta_inf] if isinstance(t, torch.Tensor)]
+        batch_shape = torch.broadcast_shapes(*[t.shape for t in tensors]) if tensors else ()
+
+        def AT(x):  # “as tensor” - short version for radability
+            return torch.as_tensor(x, dtype=delta.dtype, device=delta.device)
+
+        # Broadcast variables/constants to batch once
+        sind = torch.sin(delta).expand(batch_shape)
+        cosd = torch.cos(delta).expand(batch_shape)
+        v_inf_x = (AT(1.0) * v_inf * torch.cos(theta_inf)).expand(batch_shape)
+        v_inf_y = (AT(1.0) * v_inf * torch.sin(theta_inf)).expand(batch_shape)
+
+        ra_t   = AT(ra)
+        Rl_t   = AT(Rl)
+        Xl_t   = AT(Xl)
+        xd_p   = AT(xd_p)
+        xq_p   = AT(xq_p)
+
+        # Build A row-by-row (shape [*B, 6, 6])
+        row0 = torch.stack([AT(1.0).expand(batch_shape), AT(0.0).expand(batch_shape),
+                            ra_t.expand(batch_shape), AT(0.0).expand(batch_shape),
+                            AT(0.0).expand(batch_shape), AT(1.0).expand(batch_shape)], dim=-1)
+        row1 = torch.stack([AT(0.0).expand(batch_shape), AT(1.0).expand(batch_shape),
+                            AT(0.0).expand(batch_shape), ra_t.expand(batch_shape),
+                            AT(-1.0).expand(batch_shape), AT(0.0).expand(batch_shape)], dim=-1)
+        row2 = torch.stack([cosd, -sind,
+                            -Rl_t*cosd + Xl_t*sind,
+                            Rl_t*sind + Xl_t*cosd,
+                            AT(0.0).expand(batch_shape), AT(0.0).expand(batch_shape)], dim=-1)
+        row3 = torch.stack([sind,  cosd,
+                            -Rl_t*sind - Xl_t*cosd,
+                            -Rl_t*cosd + Xl_t*sind,
+                            AT(0.0).expand(batch_shape), AT(0.0).expand(batch_shape)], dim=-1)
+        row4 = torch.stack([AT(0.0).expand(batch_shape), AT(1.0).expand(batch_shape),
+                            xd_p.expand(batch_shape), ra_t.expand(batch_shape),
+                            AT(0.0).expand(batch_shape), AT(0.0).expand(batch_shape)], dim=-1)
+        row5 = torch.stack([AT(1.0).expand(batch_shape), AT(0.0).expand(batch_shape),
+                            ra_t.expand(batch_shape), -xq_p.expand(batch_shape),
+                            AT(0.0).expand(batch_shape), AT(0.0).expand(batch_shape)], dim=-1)
+
+        A = torch.stack([row0, row1, row2, row3, row4, row5], dim=-2)  # shape: [..., 6, 6]
+        # Add tiny regularization to the diagonal
+        A = A + AT(reg_eps) * torch.eye(6, dtype=A.dtype, device=A.device)
+
+        # Build b (shape [..., 6, 1]) in one go
+        b0 = AT(0.0).expand(batch_shape)
+        b1 = AT(0.0).expand(batch_shape)
+        b2 = v_inf_x
+        b3 = v_inf_y
+        b4 = e_q_dash
+        b5 = e_d_dash
+        b = torch.stack([b0, b1, b2, b3, b4, b5], dim=-1).unsqueeze(-1)  #  shape: [..., 6, 1]
+
+        sol = torch.linalg.solve(A, b)
+
+        vd, vq, id_, iq_, psi_d, psi_q = (sol[..., i, 0] for i in range(6))
+        return vd, vq, id_, iq_, psi_d, psi_q
+
+
+
     def odequations(self, t, x):
         """
         Calculates the derivatives of the state variables for the synchronous machine model.
@@ -287,7 +420,7 @@ class SynchronousMachineModels():
         Returns:
             list: A list of derivatives, different for each model type.
         """
-        # bruno's model written separately:
+        # bruno's models written separately:
         if self.model_flag == "SM6_IB_AVR_bruno":
             """
             6-th order SM model from Sauer-Pai with infinite bus and simple AVR
@@ -342,6 +475,53 @@ class SynchronousMachineModels():
 
             return [ddelta_dt, domega_dt, dE_d_dash_dt, dE_q_dash_dt, 
                 dpsi_d_pp_dt, dpsi_q_pp_dt, dV_inf_dt, dtheta_inf_dt, dE_f_dt]
+
+
+        if self.model_flag == "SM_two_axis_bruno":
+            """
+            Two-axis SM model from Sauer-Pai with infinite bus and simple AVR
+            Returns time derivatives of the state variables
+            delta: rotor electrical angle (rad)
+            omega: per‑unit rotor speed
+            E_d_dash, E_q_dash: d-q transient emfs (pu)
+            V_t: terminal voltage magnitude (pu)
+            E_f: field voltage (and simplified integrator) (pu)
+            """
+            (delta, omega, E_d_dash, E_q_dash, V_inf, theta_inf, E_f) = x
+
+            # Solve 6 algebraic states all at once
+            V_d, V_q, I_d, I_q, psi_d, psi_q = self._algebraic_block_simple(
+                delta, E_d_dash, E_q_dash, V_inf, theta_inf
+            )
+
+            # dynamics: transient and subtransient
+            dE_q_dash_dt = (1 / self.T_d0) * (
+                E_f + E_q_dash - (self.Xd - self.X_d) * I_d
+            )
+            dE_d_dash_dt = (1 / self.T_q0) * (
+                -E_d_dash + (self.Xq - self.X_q) * I_q
+            )
+
+            # mechanical dynamics - use electrical power Pe = V_d * I_d + V_q * I_q
+            Pe = ( V_d * I_d + V_q * I_q )
+            #tau_e = psi_d * I_q - psi_q * I_d
+            ddelta_dt = self.omega_B * (omega - 1.0)
+            #domega_dt = (self.P_m_mach - tau_e - self.D * (omega - 1.0)) / (2 * self.H)
+            domega_dt = (self.P_m_mach - Pe - self.D * (omega - 1.0)) / (2 * self.H)
+
+            # AVR dynamics - simple model 1 
+            V_t = np.sqrt(V_d**2 + V_q**2) if not(isinstance(V_d, torch.Tensor)) else torch.sqrt(V_d**2 + V_q**2)
+            #error = self.Vref - V_t
+            #dz_dt = self.K_i * error
+            #dE_f_dt = ((self.K_p*error + z) - E_f) / self.T_E
+            dE_f_dt = self.Kexc_simple*(self.Vref - V_t)
+
+            # Infinite bus voltage is constant
+            dV_inf_dt = 0.0
+            dtheta_inf_dt = 0.0
+
+            return [ddelta_dt, domega_dt, dE_d_dash_dt, dE_q_dash_dt, 
+                    dV_inf_dt, dtheta_inf_dt, dE_f_dt]
 
 
         

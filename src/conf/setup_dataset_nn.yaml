@@ -8,8 +8,8 @@ modelling_method : True # Modelling approach to be followed, ddelta = omega or d
 seed : 37 # Seed for reproducibility
 
 model:
-  model_flag : "SM6_IB_AVR_bruno" # Choose between "SM_IB" or "SM4" or "SM_AVR" or "SM_AVR_GOV" or "SM6"
-  machine_num : 9 # Set of machine parameters to be used
+  model_flag : "SM_two_axis_bruno" # Choose between "SM_IB" or "SM4" or "SM_AVR" or "SM_AVR_GOV" or "SM6"
+  machine_num : 10 # Set of machine parameters to be used
   init_condition_bounds : 1 # Final number of set of initial conditions for the collocation points to be used
   sampling: "Lhs" # Choose between "Lhs" or "Linear" or "Random" for sampling the initial conditions for collocation points
   focus_frac: 0.75   # (optional if sampling: "Focused") dial how concentrated it is
@@ -17,7 +17,7 @@ model:
   torch : True # Keep it True when training the model! and also using to create the collocaiton points
   
 dataset:
-  number : 3 # Number of dataset to be used
+  number : 1 # Number of dataset to be used
   shuffle: True # Shuffle the trajectories of the dataset # If True, the dataset will be shuffled
   split_ratio: 0.8 # Train and validation/test split ratio, the rest is splitted equally for validation/test
   validation_flag : True # Use validation set
@@ -33,7 +33,7 @@ nn:
   hidden_dim: 64 # 20 if Kan
   loss_criterion : "MSELoss" # Choose between "MSELoss" or "L1Loss" or "SmoothL1Loss"
   time_factored_loss : False # Use time factored loss or not
-  optimizer : "LBFGS" # Choose between "Adam" or "SGD" or "RMSprop" or "LBFGS"
+  optimizer : "SOAP" # Choose between "Adam" or "SGD" or "RMSprop" or "LBFGS"
   weight_init: "xavier_normal" # Choose between "xavier_normal" or "xavier_uniform" or "kaiming_normal" or "kaiming_uniform" or "normal"
   lr: 0.001
   lr_scheduler : "No_scheduler" # Choose between "StepLR", "MultiStepLR", "ExponentialLR", "ReduceLROnPlateau", "No_scheduler"

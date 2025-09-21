@@ -7,8 +7,8 @@ num_of_points : 2 # Number of points - was 1000
 modelling_method : True # Modelling approach to be followed, ddelta = omega or ddelta = omega*Omega_B
 
 model:
-  model_flag : "SM6_IB_AVR_bruno" #  Choose between "SM_IB" or "SM4" or "SM_AVR" or "SM_AVR_GOV" or "SM6"
-  machine_num : 9
+  model_flag : "SM_two_axis_bruno" #  Choose between "SM_IB" or "SM4" or "SM_AVR" or "SM_AVR_GOV" or "SM6"
+  machine_num : 10
   init_condition_bounds : 1
   sampling: "Focused" # Choose between "Lhs" or "Linear" or "Random" OR "Focused"
   focus_frac: 0.75   # (optional if sampling: "Focused") dial how concentrated it is around SS-IC
